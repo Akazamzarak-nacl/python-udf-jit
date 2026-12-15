@@ -167,6 +167,9 @@ class ResolvedTypedLoopCallable:
     bound_arguments: Mapping[str, object]
     wrapper_guard: _WrapperGuard
     wrapper_depth: int
+    # True when the outermost wrapper was an exact per-element batch passthrough
+    # (a Daft legacy ``@daft.udf`` that maps a scalar function over a Series).
+    batch_elementwise: bool = False
 
 
 class _TypedLoopDiagnosticError(RuntimeError):
@@ -483,6 +486,154 @@ def _unwrap_thin_call(
     return _UnwrappedCall(callee, bound_arguments, tuple(checks))
 
 
+def _unwrap_batch_elementwise(
+    function: types.FunctionType,
+) -> _UnwrappedCall | None:
+    """Recognize an exact per-element batch passthrough.
+
+    The recognized source shape is::
+
+        def batch(series):
+            values = series.to_pylist() if hasattr(series, "to_pylist") else list(series)
+            if not values:
+                return []
+            return [callee(item) if item is not None else None for item in values]
+
+    Every element is passed to ``callee`` unchanged and in order, ``None``
+    elements are passed through without calling ``callee``, and nothing else
+    is inspected or reordered. Such a batch UDF has the same per-element
+    semantics as a row-level UDF around ``callee``, so the scalar capture
+    proofs apply to ``callee``.
+    """
+
+    node = _function_node(function)
+    statements = _strip_docstring(list(node.body))
+    if len(statements) != 3:
+        return None
+    input_name = node.args.posonlyargs[0].arg if node.args.posonlyargs else (
+        node.args.args[0].arg if node.args.args else ""
+    )
+    if not input_name or node.args.kwonlyargs or node.args.kwarg or node.args.vararg:
+        return None
+    values_assign, empty_guard, return_statement = statements
+    if (
+        not isinstance(values_assign, ast.Assign)
+        or len(values_assign.targets) != 1
+        or not isinstance(values_assign.targets[0], ast.Name)
+        or not isinstance(values_assign.value, ast.IfExp)
+    ):
+        return None
+    values_name = values_assign.targets[0].id
+    to_pylist, hasattr_test, list_call = (
+        values_assign.value.body,
+        values_assign.value.test,
+        values_assign.value.orelse,
+    )
+    if (
+        not (
+            isinstance(to_pylist, ast.Call)
+            and isinstance(to_pylist.func, ast.Attribute)
+            and to_pylist.func.attr == "to_pylist"
+            and isinstance(to_pylist.func.value, ast.Name)
+            and to_pylist.func.value.id == input_name
+            and not to_pylist.args
+            and not to_pylist.keywords
+        )
+        or not (
+            isinstance(hasattr_test, ast.Call)
+            and isinstance(hasattr_test.func, ast.Name)
+            and hasattr_test.func.id == "hasattr"
+            and len(hasattr_test.args) == 2
+            and isinstance(hasattr_test.args[0], ast.Name)
+            and hasattr_test.args[0].id == input_name
+            and isinstance(hasattr_test.args[1], ast.Constant)
+            and hasattr_test.args[1].value == "to_pylist"
+            and not hasattr_test.keywords
+        )
+        or not (
+            isinstance(list_call, ast.Call)
+            and isinstance(list_call.func, ast.Name)
+            and list_call.func.id == "list"
+            and len(list_call.args) == 1
+            and isinstance(list_call.args[0], ast.Name)
+            and list_call.args[0].id == input_name
+            and not list_call.keywords
+        )
+    ):
+        return None
+    if (
+        not isinstance(empty_guard, ast.If)
+        or empty_guard.orelse
+        or len(empty_guard.body) != 1
+        or not isinstance(empty_guard.body[0], ast.Return)
+        or not isinstance(empty_guard.body[0].value, ast.List)
+        or empty_guard.body[0].value.elts
+        or not isinstance(empty_guard.test, ast.UnaryOp)
+        or not isinstance(empty_guard.test.op, ast.Not)
+        or not isinstance(empty_guard.test.operand, ast.Name)
+        or empty_guard.test.operand.id != values_name
+    ):
+        return None
+    if not isinstance(return_statement, ast.Return):
+        return None
+    comprehension = return_statement.value
+    if not isinstance(comprehension, ast.ListComp) or len(comprehension.generators) != 1:
+        return None
+    generator = comprehension.generators[0]
+    if (
+        generator.ifs
+        or not isinstance(generator.target, ast.Name)
+        or not isinstance(generator.iter, ast.Name)
+        or generator.iter.id != values_name
+    ):
+        return None
+    element_name = generator.target.id
+    conditional = comprehension.elt
+    if (
+        not isinstance(conditional, ast.IfExp)
+        or not (
+            isinstance(conditional.test, ast.Compare)
+            and len(conditional.test.ops) == 1
+            and isinstance(conditional.test.ops[0], ast.IsNot)
+            and len(conditional.test.comparators) == 1
+            and isinstance(conditional.test.comparators[0], ast.Constant)
+            and conditional.test.comparators[0].value is None
+            and isinstance(conditional.test.left, ast.Name)
+            and conditional.test.left.id == element_name
+        )
+        or not (
+            isinstance(conditional.orelse, ast.Constant)
+            and conditional.orelse.value is None
+        )
+        or not (
+            isinstance(conditional.body, ast.Call)
+            and isinstance(conditional.body.func, ast.Name)
+            and not conditional.body.keywords
+        )
+    ):
+        return None
+    body_call = conditional.body
+    callee_name = body_call.func.id
+    if (
+        len(body_call.args) != 1
+        or not isinstance(body_call.args[0], ast.Name)
+        or body_call.args[0].id != element_name
+        or callee_name in {input_name, values_name, element_name}
+    ):
+        return None
+    callee, callee_binding = _live_name(function, callee_name, {})
+    if not isinstance(callee, types.FunctionType) or callee_binding is None:
+        return None
+    return _UnwrappedCall(
+        callee,
+        {},
+        (
+            _LiveBinding(function, "code", "__code__", function.__code__, identity=True),
+            callee_binding,
+        ),
+    )
+
+
 def resolve_typed_loop_callable(
     function: Callable[..., object],
     *,
@@ -495,6 +646,7 @@ def resolve_typed_loop_callable(
     bindings: list[_LiveBinding] = []
     seen: set[int] = set()
     depth = 0
+    batch_elementwise = False
     while depth < max_wrapper_depth:
         if id(current) in seen:
             raise TypedCaptureError("thin_wrapper_cycle")
@@ -512,14 +664,23 @@ def resolve_typed_loop_callable(
                 dict(incoming),
                 _WrapperGuard(tuple(bindings)),
                 depth,
+                batch_elementwise,
             )
         unwrapped = _unwrap_thin_call(current, incoming)
+        if unwrapped is None:
+            unwrapped = _unwrap_batch_elementwise(current)
+            if unwrapped is not None and not batch_elementwise:
+                # Only the outermost wrapper may be the batch passthrough.
+                batch_elementwise = True
+            elif unwrapped is not None:
+                raise TypedCaptureError("nested_batch_wrapper_unsupported")
         if unwrapped is None:
             return ResolvedTypedLoopCallable(
                 current,
                 dict(incoming),
                 _WrapperGuard(tuple(bindings)),
                 depth,
+                batch_elementwise,
             )
         bindings.extend(unwrapped.bindings)
         current = unwrapped.function

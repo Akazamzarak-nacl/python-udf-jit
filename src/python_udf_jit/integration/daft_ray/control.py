@@ -4,7 +4,9 @@ import functools
 import hashlib
 import importlib
 import os
+import sys
 import threading
+import types
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -303,100 +305,114 @@ def _native_expression_lowering(
             resolved.function,
             resolved.bound_arguments,
         )
-        if output_type == "string":
-            if plan.kind == "translation":
-                for source, replacement in plan.replacements:
-                    expression = expression.replace(source, replacement)
-                return _NativeExpressionProof(
-                    expression,
-                    resolved.wrapper_guard,
-                    plan,
-                    "translation",
-                )
-            if plan.kind == "whitespace":
-                result = expression.regexp_replace(
-                    plan.arrow_pattern,
-                    " ",
-                ).lstrip().rstrip()
-                return _NativeExpressionProof(
-                    result,
-                    resolved.wrapper_guard,
-                    plan,
-                    "whitespace",
-                )
-            if plan.kind == "join_translate":
-                # Strip precedes the replacement: set members that are not
-                # whitespace (e.g. zero-width characters) must survive at
-                # text boundaries, matching the captured Python semantics.
-                scoped = (
-                    expression.lstrip().rstrip()
-                    if plan.strip_input
-                    else expression
-                )
-                result = scoped.regexp_replace(
-                    plan.arrow_pattern,
-                    " ",
-                )
-                return _NativeExpressionProof(
-                    result,
-                    resolved.wrapper_guard,
-                    plan,
-                    "join_translate",
-                )
-            if plan.kind == "regex":
-                result = expression.regexp_replace(
-                    plan.arrow_pattern,
-                    plan.replacement,
-                )
-                return _NativeExpressionProof(
-                    result,
-                    resolved.wrapper_guard,
-                    plan,
-                    "regex",
-                )
-        elif output_type == "bool":
-            if getattr(plan, "kind", "length") == "language_id":
-                patterns = dict(plan.arrow_patterns)
-                counts = {
-                    name: expression.regexp_count(pattern)
-                    for name, pattern in patterns.items()
-                }
-                english = counts["en"]
-                best_is_english = (
-                    (english >= counts["zh"])
-                    & (english >= counts["ja"])
-                    & (english >= counts["ko"])
-                    & (english >= counts["ar"])
-                    & (english >= counts["ru"])
-                )
-                nonblank = expression.regexp_count(r"\S") > 0
-                threshold = (english * 10) >= expression.length()
-                return _NativeExpressionProof(
-                    nonblank & best_is_english & threshold,
-                    resolved.wrapper_guard,
-                    plan,
-                    "language_id",
-                )
-            length = expression.length()
-            lower = (
-                length >= plan.lower
-                if plan.lower_inclusive
-                else length > plan.lower
-            )
-            upper = (
-                length <= plan.upper
-                if plan.upper_inclusive
-                else length < plan.upper
-            )
-            result = lower & upper
-            return _NativeExpressionProof(
-                result,
-                resolved.wrapper_guard,
-                plan,
-                "length",
-            )
+        return _apply_native_plan(plan, expression, resolved.wrapper_guard)
     except Exception:
         pass
+    return _NO_NATIVE_EXPRESSION
+
+
+def _apply_native_plan(
+    plan: Any,
+    expression: Any,
+    wrapper_guard: Any,
+) -> Any:
+    """Apply a captured plan on top of ``expression`` (the guarded input column)."""
+
+    output_type = getattr(plan, "output_type", "string")
+    if getattr(plan, "kind", "length") in {"length", "language_id"}:
+        output_type = "bool"
+    if output_type == "string":
+        if plan.kind == "translation":
+            for source, replacement in plan.replacements:
+                expression = expression.replace(source, replacement)
+            return _NativeExpressionProof(
+                expression,
+                wrapper_guard,
+                plan,
+                "translation",
+            )
+        if plan.kind == "whitespace":
+            result = expression.regexp_replace(
+                plan.arrow_pattern,
+                " ",
+            ).lstrip().rstrip()
+            return _NativeExpressionProof(
+                result,
+                wrapper_guard,
+                plan,
+                "whitespace",
+            )
+        if plan.kind == "join_translate":
+            # Strip precedes the replacement: set members that are not
+            # whitespace (e.g. zero-width characters) must survive at
+            # text boundaries, matching the captured Python semantics.
+            scoped = (
+                expression.lstrip().rstrip()
+                if plan.strip_input
+                else expression
+            )
+            result = scoped.regexp_replace(
+                plan.arrow_pattern,
+                " ",
+            )
+            return _NativeExpressionProof(
+                result,
+                wrapper_guard,
+                plan,
+                "join_translate",
+            )
+        if plan.kind == "regex":
+            result = expression.regexp_replace(
+                plan.arrow_pattern,
+                plan.replacement,
+            )
+            return _NativeExpressionProof(
+                result,
+                wrapper_guard,
+                plan,
+                "regex",
+            )
+    elif output_type == "bool":
+        if getattr(plan, "kind", "length") == "language_id":
+            patterns = dict(plan.arrow_patterns)
+            counts = {
+                name: expression.regexp_count(pattern)
+                for name, pattern in patterns.items()
+            }
+            english = counts["en"]
+            best_is_english = (
+                (english >= counts["zh"])
+                & (english >= counts["ja"])
+                & (english >= counts["ko"])
+                & (english >= counts["ar"])
+                & (english >= counts["ru"])
+            )
+            nonblank = expression.regexp_count(r"\S") > 0
+            threshold = (english * 10) >= expression.length()
+            return _NativeExpressionProof(
+                nonblank & best_is_english & threshold,
+                wrapper_guard,
+                plan,
+                "language_id",
+            )
+        length = expression.length()
+        lower = (
+            length >= plan.lower
+            if plan.lower_inclusive
+            else length > plan.lower
+        )
+        upper = (
+            length <= plan.upper
+            if plan.upper_inclusive
+            else length < plan.upper
+        )
+        result = lower & upper
+        return _NativeExpressionProof(
+            result,
+            wrapper_guard,
+            plan,
+            "length",
+        )
     return _NO_NATIVE_EXPRESSION
 
 
@@ -439,6 +455,107 @@ def _validate_native_expression_nonnull_series(
                     ) from None
                 raise TypeError("native_expression_null_contract_failed")
     return array
+
+
+def _legacy_batch_native_expression(
+    daft_module: Any,
+    expression_class: type[Any],
+    udf_object: Any,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Any:
+    """Lower a Daft legacy batch UDF that is an exact per-element passthrough.
+
+    Daft 0.7.2's ``@daft.udf`` produces a ``UDF`` object whose ``__call__`` builds
+    the expression directly, so these UDFs never reach ``Func.__call__``. When the
+    batch function maps one scalar function over the Series unchanged (see
+    ``_unwrap_batch_elementwise``), the scalar capture proofs apply and the UDF
+    is replaced by the same native expression as its row-level equivalent.
+
+    Null handling: the batch wrapper passes ``None`` through without calling the
+    scalar function, and Daft scalar functions return null for null input, so no
+    null guard UDF is needed on this path.
+    """
+
+    if os.environ.get("UDFJIT_COLUMNAR", "0") not in {"1", "native-expr"}:
+        return _NO_NATIVE_EXPRESSION
+    if len(args) != 1 or kwargs:
+        return _NO_NATIVE_EXPRESSION
+    if not isinstance(args[0], expression_class):
+        return _NO_NATIVE_EXPRESSION
+    try:
+        inner = object.__getattribute__(udf_object, "inner")
+        if not isinstance(inner, types.FunctionType):
+            return _NO_NATIVE_EXPRESSION
+        if object.__getattribute__(udf_object, "init_args") is not None:
+            return _NO_NATIVE_EXPRESSION
+        if object.__getattribute__(udf_object, "batch_size") is not None:
+            return _NO_NATIVE_EXPRESSION
+        request = object.__getattribute__(udf_object, "resource_request")
+        if request is not None and (
+            getattr(request, "num_gpus", 0) or getattr(request, "num_cpus", 1) > 1
+        ):
+            return _NO_NATIVE_EXPRESSION
+        from python_udf_jit.compiler.vector_predicate import (
+            VectorPredicateCaptureError,
+            capture_language_id_score_predicate,
+            capture_string_length_predicate,
+            capture_string_transform,
+        )
+        from python_udf_jit.integration.daft_ray.schema import (
+            canonicalize_logical_type,
+        )
+        from python_udf_jit.integration.daft_ray.typed_loop_worker import (
+            resolve_typed_loop_callable,
+        )
+
+        resolved = resolve_typed_loop_callable(inner)
+        if not resolved.batch_elementwise:
+            return _NO_NATIVE_EXPRESSION
+        output_type = canonicalize_logical_type(
+            object.__getattribute__(udf_object, "return_dtype")
+        )
+        if output_type == "string":
+            plan = capture_string_transform(resolved.function)
+        elif output_type == "bool":
+            try:
+                plan = capture_string_length_predicate(
+                    resolved.function,
+                    bound_arguments=resolved.bound_arguments,
+                )
+            except VectorPredicateCaptureError:
+                plan = capture_language_id_score_predicate(
+                    resolved.function,
+                    bound_arguments=resolved.bound_arguments,
+                )
+        else:
+            return _NO_NATIVE_EXPRESSION
+        if not _fineweb_experimental_plan_enabled(plan):
+            return _NO_NATIVE_EXPRESSION
+        return _apply_native_plan(plan, args[0], resolved.wrapper_guard)
+    except Exception:
+        pass
+    return _NO_NATIVE_EXPRESSION
+
+
+def _legacy_udf_class(daft_module: Any) -> type[Any] | None:
+    """Daft 0.7.2's legacy ``@daft.udf`` class, or ``None`` when unavailable."""
+
+    try:
+        decorator = getattr(daft_module, "udf", None)
+        decorator_globals = getattr(decorator, "__globals__", None)
+        legacy_class = (
+            decorator_globals.get("UDF")
+            if isinstance(decorator_globals, dict)
+            else None
+        )
+        if isinstance(legacy_class, type) and callable(
+            getattr(legacy_class, "__call__", None)
+        ):
+            return legacy_class
+    except Exception:
+        pass
+    return None
 
 
 def _native_expression_nonnull_guard(
@@ -591,12 +708,23 @@ def _install_native_expression_lineage_hooks(
                 misses=resolution.guard_misses,
                 rebuilt=resolution.rebuilt,
             )
-            return _with_lineage_bypass(
+            result = _with_lineage_bypass(
                 original,
                 resolution.dataframe,
                 *args,
                 **kwargs,
             )
+            if not resolution.rebuilt:
+                # Daft caches a materialised result on this DataFrame object
+                # (``collect()`` returns the same object). The native plan has
+                # run with its guards satisfied, so frames derived from this
+                # object must not rebuild and re-execute it: drop the lineage.
+                try:
+                    if object.__getattribute__(self, "_result") is not None:
+                        lineage.forget(self)
+                except (AttributeError, TypeError):
+                    pass
+            return result
 
         setattr(wrapped, _HOOK_MARKER, True)
         setattr(wrapped, _ORIGINAL_METHOD, original)
@@ -696,14 +824,35 @@ def install_daft_control_hooks(
             name: getattr(dataframe_class, name)
             for name in ("where", "select", "with_columns")
         }
+        # Daft 0.7.2 legacy ``@daft.udf`` batch UDFs build their expression in
+        # ``UDF.__call__`` and never reach ``Func.__call__``; hook that entry
+        # too so exact per-element batch passthroughs can be lowered.
+        legacy_class = _legacy_udf_class(daft_module)
+        legacy_method = (
+            getattr(legacy_class, "__call__", None)
+            if legacy_class is not None
+            else None
+        )
         func_installed = bool(getattr(func_method, _HOOK_MARKER, False))
+        legacy_installed = bool(
+            legacy_method is not None
+            and getattr(legacy_method, _HOOK_MARKER, False)
+        )
         operation_installed = {
             name: bool(getattr(method, _HOOK_MARKER, False))
             for name, method in dataframe_methods.items()
         }
-        if func_installed and all(operation_installed.values()):
+        if (
+            func_installed
+            and legacy_installed == (legacy_method is not None)
+            and all(operation_installed.values())
+        ):
             return HookResult(HookStatus.ALREADY_INSTALLED, "hooks_already_installed")
-        if func_installed or any(operation_installed.values()):
+        if (
+            func_installed
+            or legacy_installed
+            or any(operation_installed.values())
+        ):
             _emit_fail_open("partial_hook_state")
             return HookResult(HookStatus.ERROR, "partial_hook_state")
 
@@ -831,6 +980,60 @@ def install_daft_control_hooks(
         setattr(wrapped_func_call, _HOOK_MARKER, True)
         setattr(wrapped_func_call, _ORIGINAL_METHOD, original_func_call)
         func_class.__call__ = wrapped_func_call
+        if legacy_method is not None:
+            original_legacy_call = legacy_method
+
+            @functools.wraps(original_legacy_call)
+            def wrapped_legacy_call(self, *args, **kwargs):
+                nonlocal native_lineage_active
+                if _lineage_bypass_enabled() or native_lineage.bypass_enabled():
+                    return original_legacy_call(self, *args, **kwargs)
+                expression_values = (*args, *kwargs.values())
+                if not any(
+                    _contains_expression(value, expression_class)
+                    for value in expression_values
+                ):
+                    return original_legacy_call(self, *args, **kwargs)
+                with _CALL_LOCK:
+                    native_proof = _legacy_batch_native_expression(
+                        daft_module,
+                        expression_class,
+                        self,
+                        args,
+                        kwargs,
+                    )
+                    if native_proof is _NO_NATIVE_EXPRESSION:
+                        return original_legacy_call(self, *args, **kwargs)
+                    try:
+                        if not native_lineage_active:
+                            _install_native_expression_lineage_hooks(
+                                dataframe_class,
+                                native_lineage,
+                            )
+                            native_lineage_active = True
+                        fallback_expression = original_legacy_call(
+                            self,
+                            *args,
+                            **kwargs,
+                        )
+                        native_lineage.bind_candidate(
+                            fallback_expression,
+                            NativeExpressionCandidate(
+                                native_expression=native_proof.expression,
+                                input_expression=args[0],
+                                wrapper_guard=native_proof.wrapper_guard,
+                                semantic_guard=native_proof.semantic_guard,
+                                kind=native_proof.kind,
+                            ),
+                        )
+                        _record_native_expression_lowering(native_proof.kind)
+                    except Exception:
+                        return original_legacy_call(self, *args, **kwargs)
+                    return fallback_expression
+
+            setattr(wrapped_legacy_call, _HOOK_MARKER, True)
+            setattr(wrapped_legacy_call, _ORIGINAL_METHOD, original_legacy_call)
+            legacy_class.__call__ = wrapped_legacy_call
         for operation_name, original_operation in dataframe_methods.items():
             def make_operation_wrapper(name, original):
                 @functools.wraps(original)
@@ -889,6 +1092,14 @@ def uninstall_daft_control_hooks(
         func_method = func_class.__call__
         if getattr(func_method, _HOOK_MARKER, False):
             func_class.__call__ = getattr(func_method, _ORIGINAL_METHOD)
+        daft_module = sys.modules.get("daft")
+        legacy_class = (
+            _legacy_udf_class(daft_module) if daft_module is not None else None
+        )
+        if legacy_class is not None:
+            legacy_method = legacy_class.__call__
+            if getattr(legacy_method, _HOOK_MARKER, False):
+                legacy_class.__call__ = getattr(legacy_method, _ORIGINAL_METHOD)
         method_names = {
             "where",
             "select",

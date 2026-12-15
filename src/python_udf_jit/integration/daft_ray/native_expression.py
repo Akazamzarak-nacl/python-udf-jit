@@ -238,6 +238,17 @@ class NativeExpressionLineageRegistry:
     def has_lineage(self, dataframe: Any) -> bool:
         return self._lineage(dataframe) is not None
 
+    def forget(self, dataframe: Any) -> None:
+        """Drop the lineage of a DataFrame whose native plan already ran.
+
+        Daft caches a materialised result on the DataFrame object itself
+        (``collect()`` returns the same object). Once the guarded native plan
+        has executed, the lineage is no longer needed: keeping it would let a
+        later force-fallback method rebuild and re-execute the whole plan.
+        """
+
+        self._lineages.pop(id(dataframe), None)
+
     def has_lineage_in(self, value: Any) -> bool:
         if isinstance(value, self._dataframe_class):
             return self.has_lineage(value)
