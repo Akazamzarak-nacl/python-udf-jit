@@ -181,6 +181,20 @@ export UDFJIT_MODE=auto       # 自动加速
 
 当前候选的发布上限仍是 `observe-ready`；第 3 阶段只适用于受控验收环境，不是现阶段的生产建议。
 
+### 可选：MinHash 去重的归组改用并查集
+
+`UDFJIT_MINHASH_UNION_FIND=1` 让启动引导在管线导入 `runner.minhash_lsh` 之后，把其中的归组函数
+`propagate_min_labels` 在内存里换成并查集实现。管线仓库的文件不需要修改。
+
+- 适用范围：按 `runner/minhash_lsh.py` 的结构实现的 Daft on Ray 去重。签名和分桶两步不变，仍然由管线自己执行。
+- 与模式的关系：这个开关独立于 `UDFJIT_MODE`，`off` 模式下设置同样生效；不设置时不会安装任何钩子。
+- 结果：分组情况和每组保留的文档与默认实现相同。
+- 怎么确认生效：去重步骤的统计里会出现以 `union_find_` 开头的字段。
+- 管线自己的开关优先：如果同时设置了 `VOLC_DEDUP_NATIVE_PROPAGATION=1`，管线不会调用被替换的函数，这个开关不起作用。
+- 回退：去掉这个环境变量后重新启动作业。
+
+设计与实测数据见 `docs/design/2026-12-16-minhash-dedup-union-find-hook.md`。
+
 ---
 
 ## 6. 怎么确认它生效了？
