@@ -168,18 +168,33 @@ class BootstrapUnionFindHookTest(unittest.TestCase):
             self.assertIsNone(install_minhash_union_find_hook())
             self.assertIsNone(bootstrap_from_environment())
 
+        with mock.patch.dict("os.environ", {"UDFJIT_MODE": "auto"}, clear=False):
+            os.environ.pop(ENV_MINHASH_UNION_FIND, None)
+            self.assertIsNone(install_minhash_union_find_hook())
+
         self.assertNotIn(TARGET_MODULE, _POST_IMPORT_HOOKS)
 
-    def test_flag_installs_the_hook_in_off_mode_and_stays_lightweight(self):
-        environment = {ENV_MINHASH_UNION_FIND: "1", "UDFJIT_MODE": "off"}
+    def test_flag_is_ignored_outside_auto_mode(self):
+        for mode in ("off", "observe"):
+            with mock.patch.dict(
+                "os.environ",
+                {ENV_MINHASH_UNION_FIND: "1", "UDFJIT_MODE": mode},
+                clear=False,
+            ):
+                self.assertFalse(minhash_union_find_requested())
+                self.assertIsNone(install_minhash_union_find_hook())
+
+        self.assertNotIn(TARGET_MODULE, _POST_IMPORT_HOOKS)
+
+    def test_flag_installs_the_hook_in_auto_mode_and_stays_lightweight(self):
+        environment = {ENV_MINHASH_UNION_FIND: "1", "UDFJIT_MODE": "auto"}
         with mock.patch.dict("os.environ", environment, clear=False):
             self.assertTrue(minhash_union_find_requested())
             modules_before = set(sys.modules)
 
-            daft_hook = bootstrap_from_environment()
+            hook = install_minhash_union_find_hook()
 
-        self.assertIsNone(daft_hook)  # off mode still installs no Daft hook
-        hook = _POST_IMPORT_HOOKS[TARGET_MODULE]
+        self.assertIsNotNone(hook)
         self.assertEqual(TARGET_MODULE, hook.module_name)
         new_modules = set(sys.modules) - modules_before
         allowed = {"python_udf_jit.integration.daft_ray.minhash_union_find"}
@@ -201,7 +216,7 @@ class BootstrapUnionFindHookTest(unittest.TestCase):
             try:
                 with mock.patch.dict(
                     "os.environ",
-                    {ENV_MINHASH_UNION_FIND: "1", "UDFJIT_MODE": "off"},
+                    {ENV_MINHASH_UNION_FIND: "1", "UDFJIT_MODE": "auto"},
                     clear=False,
                 ):
                     hook = install_minhash_union_find_hook()

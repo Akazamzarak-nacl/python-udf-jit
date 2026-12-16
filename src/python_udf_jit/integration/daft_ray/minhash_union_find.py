@@ -17,9 +17,10 @@ keeps its result.
 The replacement is opt-in. ``UDFJIT_MINHASH_UNION_FIND=1`` makes the environment
 bootstrap install a post-import hook on ``runner.minhash_lsh`` (see
 ``python_udf_jit.bootstrap``); no file of the pipeline repository is modified.
-It is independent of ``UDFJIT_MODE``. When the pipeline runs its own local
-propagation (``VOLC_DEDUP_NATIVE_PROPAGATION=1``) it does not call
-``propagate_min_labels``, so this replacement has no effect.
+Like every other execution change it follows ``UDFJIT_MODE``: it only takes
+effect in ``auto`` mode. When the pipeline runs its own local propagation
+(``VOLC_DEDUP_NATIVE_PROPAGATION=1``) it does not call ``propagate_min_labels``,
+so this replacement has no effect.
 """
 from __future__ import annotations
 
@@ -29,6 +30,7 @@ from types import ModuleType
 from typing import Any
 
 ENV_MINHASH_UNION_FIND = "UDFJIT_MINHASH_UNION_FIND"
+MODE_VARIABLE = "UDFJIT_MODE"
 TARGET_MODULE = "runner.minhash_lsh"
 TARGET_FUNCTION = "propagate_min_labels"
 
@@ -40,7 +42,12 @@ REPRESENTATIVE_COLUMN = "component_rep"
 
 
 def minhash_union_find_requested() -> bool:
-    return os.environ.get(ENV_MINHASH_UNION_FIND, "0") == "1"
+    """``True`` when the switch is set and ``UDFJIT_MODE`` allows execution changes."""
+
+    return (
+        os.environ.get(ENV_MINHASH_UNION_FIND, "0") == "1"
+        and os.environ.get(MODE_VARIABLE, "off") == "auto"
+    )
 
 
 def propagate_min_labels_union_find(

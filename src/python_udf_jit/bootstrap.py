@@ -127,10 +127,11 @@ def install_minhash_union_find_hook() -> PostImportHook | None:
 def bootstrap_from_environment() -> PostImportHook | None:
     """Lightweight `.pth` entry: never import Daft/Ray in off mode or eagerly.
 
-    Returns the Daft hook, which is ``None`` in ``off`` mode. Independently of
-    ``UDFJIT_MODE``, the MinHash union-find hook is installed when
-    ``UDFJIT_MINHASH_UNION_FIND=1``; it only registers a post-import hook and
-    imports neither Daft nor NumPy here.
+    Returns the Daft hook, which is ``None`` in ``off`` mode. When
+    ``UDFJIT_MINHASH_UNION_FIND=1`` is set as well, the MinHash union-find hook
+    is installed too, but only in ``auto`` mode: like the rest of the runtime it
+    does nothing in ``off`` and ``observe``. The entry only registers
+    post-import hooks and imports neither Daft nor NumPy.
     """
 
     daft_hook = None

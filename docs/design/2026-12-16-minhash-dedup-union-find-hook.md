@@ -24,6 +24,7 @@
 | 版本 | 日期 | 修订人 | 修订说明 |
 | --- | --- | --- | --- |
 | V0.1 | 2026-12-16 | Python UDF JIT 项目组 | 首次提出：由环境变量控制的并查集运行时替换，接入现有启动引导。 |
+| V0.2 | 2026-12-16 | Python UDF JIT 项目组 | 开关改为遵循 `UDFJIT_MODE`，仅在 `auto` 模式生效；补充全部原生表达式替换同时启用时的端到端结果。 |
 
 ## Keywords 关键词
 
@@ -76,7 +77,7 @@ Data-Juicer 1.5.2 的去重算子 `DocumentMinhashDeduplicator`（`data_juicer/o
 
 启动引导文件 `docker/scalar-piercing/python-udf-jit-bootstrap.pth` 只有一行，调用 `bootstrap_from_environment()`。
 镜像里安装的 `python-udf-jit-bootstrap.pth` 与它内容相同。本设计不新增启动文件，只扩展这个函数：
-它仍然返回 Daft 钩子（`off` 模式下为空），并在请求时另外登记 MinHash 钩子。
+它仍然返回 Daft 钩子（`off` 模式下为空），并在 `auto` 模式且设置了开关时另外登记 MinHash 钩子。
 
 钩子的工作方式与捕获层挂钩 Daft 的方式相同：`runner.minhash_lsh` 被导入并初始化完成后，钩子把模块里的
 `propagate_min_labels` 指向新函数。`minhash_lsh_dedup` 在调用时按名字查找这个函数，因此会调用到新实现。
@@ -110,7 +111,8 @@ Data-Juicer 1.5.2 的去重算子 `DocumentMinhashDeduplicator`（`data_juicer/o
 
 ## 5.3 与模式和其他开关的关系
 
-- 开关独立于 `UDFJIT_MODE`。`off` 模式下设置同样生效；不设置时不登记任何钩子，也不导入 Daft 或 NumPy。
+- 开关遵循 `UDFJIT_MODE`，只在 `auto` 模式生效；`off` 和 `observe` 模式下设置同样不起作用，这与其他执行层面的改动一致。
+  不设置开关时不登记任何钩子，也不会导入 Daft 或 NumPy。
 - 管线自己的本地归组开关优先。设置了 `VOLC_DEDUP_NATIVE_PROPAGATION=1` 时，管线调用的是另一个函数，
   不会执行被替换的 `propagate_min_labels`。
 - 桶表缺少约定的列时，替换函数报错并指出缺少的列名，不回退到默认实现。
@@ -130,7 +132,8 @@ Data-Juicer 1.5.2 的去重算子 `DocumentMinhashDeduplicator`（`data_juicer/o
 - 归组：经过多个桶相连的文档得到同一个代表；只有一篇文档的桶不合并；文档编号不连续、行序打乱时代表仍是编号最小者；
   与参考的标签传播在随机桶表上逐篇一致；桶表缺少列时报错。
 - 安装：只替换目标函数，模块的其他内容不变；模块没有目标函数时不做改动。
-- 启动引导：不设置开关时不登记钩子；设置开关时在 `off` 模式下也会登记，并且不导入 Daft、NumPy 或 Ray；
+- 启动引导：不设置开关时不登记钩子；设置开关时在 `off` 和 `observe` 模式下不登记，在 `auto` 模式下登记，
+  并且不导入 Daft、NumPy 或 Ray；
   管线模块被导入后，函数恰好被替换一次。
 
 同一目录下原有的测试全部通过（193 个）；`test_language_helper` 的收集错误在基线中已经存在。

@@ -187,7 +187,7 @@ export UDFJIT_MODE=auto       # 自动加速
 `propagate_min_labels` 在内存里换成并查集实现。管线仓库的文件不需要修改。
 
 - 适用范围：按 `runner/minhash_lsh.py` 的结构实现的 Daft on Ray 去重。签名和分桶两步不变，仍然由管线自己执行。
-- 与模式的关系：这个开关独立于 `UDFJIT_MODE`，`off` 模式下设置同样生效；不设置时不会安装任何钩子。
+- 与模式的关系：这个开关遵循 `UDFJIT_MODE`，只在 `auto` 模式下生效；`off` 和 `observe` 模式下设置同样不起作用。不设置时不登记任何钩子。
 - 结果：分组情况和每组保留的文档与默认实现相同。
 - 怎么确认生效：去重步骤的统计里会出现以 `union_find_` 开头的字段。
 - 管线自己的开关优先：如果同时设置了 `VOLC_DEDUP_NATIVE_PROPAGATION=1`，管线不会调用被替换的函数，这个开关不起作用。
