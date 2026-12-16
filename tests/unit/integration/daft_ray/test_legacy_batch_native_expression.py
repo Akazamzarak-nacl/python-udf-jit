@@ -7,6 +7,7 @@ when Daft is not importable.
 from __future__ import annotations
 
 import contextlib
+import functools
 import io
 import os
 import re
@@ -54,6 +55,21 @@ def whitespace_text(value: str) -> str:
 
 def html_text(value: str) -> str:
     return _HTML_RE.sub(" ", value)
+
+
+_OFFICIAL_STYLE_MEMBERS = frozenset({"\t", " ", "\u00a0", "\u200b", "\u3000"})
+
+
+@functools.lru_cache(maxsize=1)
+def _official_style_members() -> frozenset[str]:
+    return frozenset(_OFFICIAL_STYLE_MEMBERS)
+
+
+def official_whitespace_text(value: str) -> str:
+    """The shape of Data-Juicer's whitespace_normalization_mapper (a join_translate plan)."""
+    text = value.strip()
+    spaces = _official_style_members()
+    return "".join(char if char not in spaces else " " for char in text)
 
 
 def wordy(value: str) -> bool:
@@ -162,6 +178,35 @@ class LegacyBatchNativeExpressionTest(unittest.TestCase):
         self.assertNotIn("UDF", self.explain(plan))
         self.assertEqual(plan.to_pydict()["norm"], ["a b", "plain", " x "])
         self.assertEqual(self.counters()["native_expression_regex_plans"], 1)
+
+    def test_batch_passthrough_lowers_an_enabled_join_translate_plan(self):
+        rows = ["  a\u00a0b\u200b ", "c\t\td", None]
+        with mock.patch.dict(
+            "os.environ", {"UDFJIT_JOIN_TRANSLATE_LOWERING": "1"}, clear=False
+        ):
+            plan = daft.from_pydict({"text": rows}).with_column(
+                "norm", batch_passthrough(official_whitespace_text)(col("text"))
+            )
+
+        # The class environment records diagnostics, so the plan counter for
+        # this kind must exist; otherwise the lowering would be dropped.
+        self.assertNotIn("UDF", self.explain(plan))
+        self.assertEqual(
+            plan.to_pydict()["norm"],
+            [official_whitespace_text(row) if row is not None else None for row in rows],
+        )
+        self.assertEqual(
+            self.counters()["native_expression_join_translate_plans"], 1
+        )
+
+    def test_join_translate_plan_stays_off_without_its_switch(self):
+        plan = daft.from_pydict({"text": ["  a b "]}).with_column(
+            "norm", batch_passthrough(official_whitespace_text)(col("text"))
+        )
+        self.assertIn("UDF", self.explain(plan))
+        self.assertEqual(
+            self.counters()["native_expression_join_translate_plans"], 0
+        )
 
     def test_batch_passthrough_keeps_none_values(self):
         plan = daft.from_pydict({"text": ["  a  b ", None, "  e  "]}).with_column(

@@ -77,6 +77,7 @@ class ColumnarRuntimeCounters:
     postcommit_replays: int = 0
     native_expression_translation_plans: int = 0
     native_expression_whitespace_plans: int = 0
+    native_expression_join_translate_plans: int = 0
     native_expression_regex_plans: int = 0
     native_expression_language_id_plans: int = 0
     native_expression_length_plans: int = 0
@@ -170,6 +171,7 @@ def record_native_expression_lowering(kind: str) -> None:
     if field not in {
         "native_expression_translation_plans",
         "native_expression_whitespace_plans",
+        "native_expression_join_translate_plans",
         "native_expression_regex_plans",
         "native_expression_language_id_plans",
         "native_expression_length_plans",
