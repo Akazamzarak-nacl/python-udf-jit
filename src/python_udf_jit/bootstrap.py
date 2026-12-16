@@ -88,24 +88,53 @@ def install_post_import_hook(
     return hook
 
 
-def bootstrap_from_environment() -> PostImportHook | None:
-    """Lightweight `.pth` entry: never import Daft/Ray in off mode or eagerly."""
+def _install_daft_hooks(module: ModuleType) -> None:
+    from python_udf_jit.integration.daft_ray.control import (
+        install_default_daft_hooks,
+    )
 
-    if os.environ.get("UDFJIT_MODE", "off") == "off":
-        return None
-
-    def install(module: ModuleType) -> None:
-        from python_udf_jit.integration.daft_ray.control import (
-            install_default_daft_hooks,
+    result = install_default_daft_hooks(module)
+    if (
+        os.environ.get("UDFJIT_DIAGNOSTICS", "off") != "off"
+        and result.status.value not in {"installed", "already_installed"}
+    ):
+        raise RuntimeError(
+            f"diagnostic_bootstrap_failed:{result.reason}"
         )
 
-        result = install_default_daft_hooks(module)
-        if (
-            os.environ.get("UDFJIT_DIAGNOSTICS", "off") != "off"
-            and result.status.value not in {"installed", "already_installed"}
-        ):
-            raise RuntimeError(
-                f"diagnostic_bootstrap_failed:{result.reason}"
-            )
 
-    return install_post_import_hook("daft", install)
+def _install_minhash_union_find(module: ModuleType) -> None:
+    from python_udf_jit.integration.daft_ray.minhash_union_find import (
+        install_union_find_propagation,
+    )
+
+    install_union_find_propagation(module)
+
+
+def install_minhash_union_find_hook() -> PostImportHook | None:
+    """Hook ``runner.minhash_lsh`` when ``UDFJIT_MINHASH_UNION_FIND=1``, else ``None``."""
+
+    from python_udf_jit.integration.daft_ray.minhash_union_find import (
+        TARGET_MODULE,
+        minhash_union_find_requested,
+    )
+
+    if not minhash_union_find_requested():
+        return None
+    return install_post_import_hook(TARGET_MODULE, _install_minhash_union_find)
+
+
+def bootstrap_from_environment() -> PostImportHook | None:
+    """Lightweight `.pth` entry: never import Daft/Ray in off mode or eagerly.
+
+    Returns the Daft hook, which is ``None`` in ``off`` mode. Independently of
+    ``UDFJIT_MODE``, the MinHash union-find hook is installed when
+    ``UDFJIT_MINHASH_UNION_FIND=1``; it only registers a post-import hook and
+    imports neither Daft nor NumPy here.
+    """
+
+    daft_hook = None
+    if os.environ.get("UDFJIT_MODE", "off") != "off":
+        daft_hook = install_post_import_hook("daft", _install_daft_hooks)
+    install_minhash_union_find_hook()
+    return daft_hook
