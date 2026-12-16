@@ -275,10 +275,17 @@ def batch(series):                                             # 恰好一个位
 逐行形态下的提升来自把逐行调用 Python 的开销换成 Daft 内部计算。正式运行方式下 mapper 已经按批并行执行，
 这部分开销本来就小，替换带来的收益也随之消失。
 
-## 6.5 未解决的问题
+## 6.5 已解决的问题
 
-- 打开 `UDFJIT_JOIN_TRANSLATE_LOWERING=1` 的那一臂（42 核适配版）计数器与默认臂完全相同，执行计划里仍有 5 个 actor 池阶段，
-  即空白规范化没有被替换；而在单独的探针脚本里，同一个函数在同样的开关下能被识别并绑定。两者差异的原因没有查明。
+打开 `UDFJIT_JOIN_TRANSLATE_LOWERING=1` 的那一臂（42 核适配版）计数器与默认臂完全相同，执行计划里仍有 5 个 actor 池阶段，
+即空白规范化没有被替换。原因已经查明并修复：诊断计数只接受五种计划，没有 `join_translate`。设置了诊断目录
+`UDFJIT_COLUMNAR_DIAGNOSTIC_DIR` 时，钩子在绑定原生表达式之后记录计划种类，这一步抛出异常，被钩子的兜底逻辑吞掉，
+整个替换随之放弃；不设置诊断目录时则替换成功，所以之前计划导出和真实运行的结果不一致。
+修复是在 `ColumnarRuntimeCounters` 中增加 `native_expression_join_translate_plans`，并新增回归测试
+（`test_batch_passthrough_lowers_an_enabled_join_translate_plan`，在设置诊断目录的条件下运行）。
+
+## 6.6 仍未解决的问题
+
 - 168 分区的完整运行在 204 上因宿主机内存不足无法完成，所以没有 168 核适配版的总耗时数据。
 
 # 7 局限与未覆盖

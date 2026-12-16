@@ -1,0 +1,206 @@
+# 统一入口管线加速使能说明
+
+## 1. 文档信息
+
+| 项目 | 内容 |
+| --- | --- |
+| 目的 | 说明如何让两项加速在统一入口（`scripts/pipelines/run_primary_pipeline.py`）下生效：批式 UDF 的原生表达式替换，以及 MinHash 去重的并查集归组 |
+| 适用代码 | 分支 `feat/batch-udf-native-expression-and-minhash-union-find`，基于 `master` 的 `7055182a29c` |
+| 适用环境 | Python 3.14.3、Daft 0.7.2、Ray 2.55.0、PyArrow 22.0.0；管线仓库 volc_operator_sim（`8bd1ac5fe410`） |
+| 验证环境 | 204 服务器，`cross_arch` 的 42 核适配版，FineWeb-Edu 前 10 万行 |
+| 状态 | 实验性；未经 python-udf-jit 维护者审查 |
+
+## 2. 两项加速分别做什么
+
+- **原生表达式替换**：把与 Python UDF 语义相同的步骤换成 Daft 自带的运算。统一入口下 mapper 以批式 UDF 运行，本分支让替换在这种形态下也生效，并在原生计划执行成功后清除登记，避免 MinHash 去重后面的操作把清洗链重跑一遍。
+- **MinHash 并查集归组**：去重的“归组”一步默认在 Ray 集群上按轮执行，是整条管线最耗时的部分。本分支在运行时把它换成并查集，分组结果不变，管线仓库的文件不需要修改。
+
+## 3. 开关一览
+
+所有开关都是环境变量，需要传到运行管线的容器里。
+
+| 环境变量 | 取值 | 作用 | 不设置时 |
+| --- | --- | --- | --- |
+| `UDFJIT_MODE` | `auto` | 总开关。两项加速都只在 `auto` 模式下生效 | `off`，全部不生效 |
+| `UDFJIT_MANIFEST_PATH` | 清单文件的路径 | `auto` 模式需要的兼容性清单，路径必须是容器内能访问的路径 | 未设置时钩子不安装 |
+| `UDFJIT_COLUMNAR` | `1` 或 `native-expr` | 启用原生表达式替换 | `0`，不替换 |
+| `UDFJIT_FINEWEB_LINKS_LOWERING` | `1` | 允许替换“去链接” | `0`，该步骤保留 Python |
+| `UDFJIT_FINEWEB_COPYRIGHT_LOWERING` | `1` | 允许替换“去版权” | `0`，该步骤保留 Python |
+| `UDFJIT_JOIN_TRANSLATE_LOWERING` | `1` | 允许替换“空白规范化”（Data-Juicer 官方实现） | `0`，该步骤保留 Python |
+| `UDFJIT_FINEWEB_LANGUAGE_ID_LOWERING` | `1` | 允许替换“语言识别过滤” | `0`，该步骤保留 Python |
+| `UDFJIT_MINHASH_UNION_FIND` | `1` | MinHash 归组改用并查集 | `0`，使用管线的默认做法 |
+| `UDFJIT_COLUMNAR_DIAGNOSTIC_DIR` | 一个可写的目录 | 把替换计划的计数写到这个目录，用于确认替换生效 | 不记录 |
+| `UDFJIT_DIAGNOSTICS` | `off` | 关闭深度诊断。测量性能时保持关闭 | `off` |
+| `PYTHONJITUDFDIAGNOSTICS` | `0` | 同上，工作进程一侧的开关 | 不设置 |
+
+没有列入上表的替换（去 HTML、标点规范化、长度过滤等）在 `UDFJIT_COLUMNAR` 打开后默认生效，不需要单独的开关。
+
+## 4. 使能步骤
+
+下面的命令以 204 上的目录为例。`<udfjit>` 指 python-udf-jit 的检出目录，`<pipeline>` 指管线仓库 volc_operator_sim 的目录，`<out>` 指输出目录。
+
+### 第 1 步：取得包含本分支代码的环境
+
+有两种方式，选一种。
+
+**方式 A：重建镜像（正式使用时采用）。** 在本分支上按仓库现有的方式构建镜像（`docker/scalar-piercing/`）。启动引导文件 `python-udf-jit-bootstrap.pth` 由镜像构建过程安装，内容不需要改动。构建完成后用下面的命令确认：
+
+```bash
+docker run --rm --entrypoint bash <镜像名> -lc \
+  'cat /opt/python314/lib/python3.14/site-packages/python-udf-jit-bootstrap.pth'
+```
+
+应该只有一行，以 `import python_udf_jit.bootstrap` 开头，并包含 `bootstrap_from_environment()`。再确认代码是本分支的版本：
+
+```bash
+docker run --rm --entrypoint bash <镜像名> -lc \
+  'python3.14 -c "import python_udf_jit.integration.daft_ray.minhash_union_find as m; print(m.ENV_MINHASH_UNION_FIND)"'
+```
+
+应该输出 `UDFJIT_MINHASH_UNION_FIND`。如果提示找不到模块，说明镜像里的代码不包含本分支。
+
+**方式 B：不重建镜像，挂载分支的源码。** 在 204 上检出分支：
+
+```bash
+cd /home/dyf
+git clone -b feat/batch-udf-native-expression-and-minhash-union-find \
+  https://github.com/Akazamzarak-nacl/python-udf-jit.git udfjit-accel
+```
+
+启动容器时把整个检出目录挂进去，并把它的 `src` 目录放到 `PYTHONPATH` 的最前面（命令见第 3 步）。
+
+### 第 2 步：设置环境变量
+
+把下面这些变量用 `docker run` 的 `-e` 参数传给容器。在宿主机上先定义，后面直接引用：
+
+```bash
+export UDFJIT_MODE=auto
+export UDFJIT_COLUMNAR=1
+export UDFJIT_MANIFEST_PATH=/opt/udfjit/config/scalar-piercing-manifest.json
+export UDFJIT_FINEWEB_LINKS_LOWERING=1
+export UDFJIT_FINEWEB_COPYRIGHT_LOWERING=1
+export UDFJIT_JOIN_TRANSLATE_LOWERING=1
+export UDFJIT_FINEWEB_LANGUAGE_ID_LOWERING=1
+export UDFJIT_MINHASH_UNION_FIND=1
+export UDFJIT_DIAGNOSTICS=off
+export PYTHONJITUDFDIAGNOSTICS=0
+```
+
+`UDFJIT_MANIFEST_PATH` 要填容器内的路径。上面对应的是把分支的检出目录挂载到容器 `/opt/udfjit` 的写法。
+
+### 第 3 步：通过统一入口启动
+
+下面是一次完整的启动命令。除标注“加速相关”的几行外，其余与不启用加速时相同。
+
+```bash
+docker run --rm --network none --cpuset-cpus 0-383 --cpuset-mems 0-3 \
+  --shm-size=48g --memory=96g --entrypoint bash \
+  -v /home/dyf/don102-v1-204:/work/don102 \
+  -v /home/sunrui/udf-jit-bench/de_bench_txt02/fixtures/primary7:/work/don102/ua/run/data/fixtures/primary7:ro \
+  -v /home/sunrui/udf-jit-bench/models:/models:ro \
+  -v /home/dyf/don102-v1-204/bin/lscpu:/usr/local/bin/lscpu:ro \
+  -v /home/dyf/udfjit-accel:/opt/udfjit:ro \
+  -w /work/don102/ua/volc_204b \
+  -e PYTHONPATH=/opt/udfjit/src:/work/don102/ua/volc_204b \
+  -e VOLC_DE_BENCH_ROOT=/work/don102/ua/run/data \
+  -e VOLC_REAL_TEXT_OPS=0 -e DATA_JUICER_MODELS_CACHE=/models -e NLTK_DATA=/models/nltk_data \
+  -e PYTHONHASHSEED=0 \
+  -e UDFJIT_MODE -e UDFJIT_COLUMNAR -e UDFJIT_MANIFEST_PATH \
+  -e UDFJIT_FINEWEB_LINKS_LOWERING -e UDFJIT_FINEWEB_COPYRIGHT_LOWERING \
+  -e UDFJIT_JOIN_TRANSLATE_LOWERING -e UDFJIT_FINEWEB_LANGUAGE_ID_LOWERING \
+  -e UDFJIT_MINHASH_UNION_FIND -e UDFJIT_DIAGNOSTICS -e PYTHONJITUDFDIAGNOSTICS \
+  -e UDFJIT_COLUMNAR_DIAGNOSTIC_DIR=/work/don102/ua/run/diag \
+  python-udf-jit-volc:u13-stock-ft -lc \
+  "python3.14 scripts/pipelines/run_primary_pipeline.py text --profile cross_arch --out-dir /work/don102/ua/run/out"
+```
+
+说明：
+
+- `-e 名称` 不带值时，Docker 会把宿主机上同名的环境变量传进容器。
+- `UDFJIT_COLUMNAR_DIAGNOSTIC_DIR` 那一行可以省略；省略后不记录替换计划，其余行为相同。
+- 统一入口的启动脚本只清理以 `VOLC_` 开头的实验变量和少数 Ray 变量，`UDFJIT_` 开头的变量会原样传给管线进程。
+- 采用方式 A（镜像里已有本分支代码）时，去掉挂载 `/opt/udfjit` 的那一行，并把 `PYTHONPATH` 中的 `/opt/udfjit/src:` 去掉，`UDFJIT_MANIFEST_PATH` 改成镜像内清单文件的实际路径。
+
+## 5. 确认生效
+
+### 5.1 确认并查集归组已生效
+
+```bash
+python3 - <<'PY'
+import glob, json
+report = json.load(open(glob.glob("<out>/artifacts/*.json")[0]))
+barrier = report["metrics"]["eager_barriers"][0]
+print("归组耗时(秒):", round(barrier["component_propagation_s"], 3))
+print({key: value for key, value in barrier.items() if key.startswith("union_find_")})
+PY
+```
+
+输出里出现 `union_find_documents`、`union_find_buckets_merged` 等字段，说明并查集已生效；`component_propagation_s` 应在 1 秒左右。没有生效时，这个耗时是几百秒，也没有 `union_find_` 开头的字段。
+
+### 5.2 确认原生表达式替换已生效
+
+前提是启动时设置了 `UDFJIT_COLUMNAR_DIAGNOSTIC_DIR`。把下面的 `<诊断目录>` 换成它的值。
+
+```bash
+python3 - <<'PY'
+import glob, json
+counters = {}
+for path in glob.glob("<诊断目录>/*.json"):
+    for key, value in json.load(open(path))["counters"].items():
+        counters[key] = counters.get(key, 0) + value
+print({key: value for key, value in sorted(counters.items()) if key.endswith("_plans")})
+print("守卫检查:", counters.get("native_expression_guard_checks"),
+      "回退重建:", counters.get("native_expression_fallback_rebuilds"))
+PY
+```
+
+以 `_plans` 结尾的字段是各类替换计划的数量，守卫检查的次数应与计划总数相同，回退重建应为 0。
+
+### 5.3 查看还剩几个 Python mapper 阶段
+
+```bash
+tr '\r' '\n' < <out>/pipeline.log | grep -m1 -o 'InMemoryScan->[^:]*DistributedActorPoolProject[^:]*' \
+  | grep -o DistributedActorPoolProject | wc -l
+```
+
+关闭加速时是 7；启用的替换越多，这个数字越小。
+
+## 6. 关闭与回退
+
+| 目标 | 做法 |
+| --- | --- |
+| 两项加速全部关闭 | 去掉所有 `UDFJIT_` 变量，或把 `UDFJIT_MODE` 设为 `off` |
+| 只关闭并查集归组 | 去掉 `UDFJIT_MINHASH_UNION_FIND`，或把它设为 `0` |
+| 只关闭原生表达式替换 | 把 `UDFJIT_COLUMNAR` 设为 `0` |
+| 恢复某一个被替换的步骤 | 把对应的 `*_LOWERING` 变量设为 `0` |
+
+环境变量在进程启动时读取，修改后需要重新启动作业。
+
+另外，管线自己的本地归组开关优先：设置了 `VOLC_DEDUP_NATIVE_PROPAGATION=1` 时（通过统一入口的 `--tuning` 参数），管线不会调用被替换的函数，并查集不起作用。
+
+## 7. 运行测试
+
+```bash
+cd <udfjit>
+PYTHONPATH=src python3.14 -m unittest tests.unit.integration.daft_ray.test_minhash_union_find -v
+PYTHONPATH=src python3.14 -m unittest tests.unit.integration.daft_ray.test_legacy_batch_native_expression -v
+```
+
+这两个文件是基于 `unittest` 的测试，不需要安装 pytest。第二个文件安装捕获层钩子，需要在前面表格所列的锁定环境中运行。
+
+## 8. 性能数据
+
+测试条件：204 服务器，统一入口，`cross_arch` 的 42 核适配版（为适应 204 的内存，把核数和分区数从 168 调到 42），FineWeb-Edu 前 10 万行。
+
+| 配置 | 总耗时 | 清洗和过滤 | MinHash 归组 |
+| --- | --- | --- | --- |
+| 不启用加速（`UDFJIT_MODE=off`） | 398.9 秒（两次平均） | 53.4 秒 | 326.3 秒 |
+| 只启用并查集归组 | 70.5 秒 | 58.2 秒 | 0.6 秒 |
+
+几种配置的输出逐行相同。
+
+## 9. 注意事项
+
+- 42 核适配版不是正式档的原始数值。168 核的配置在 204 上会因为宿主机内存不足而无法完成，所以没有 168 核的数据。
+- 结果文件里标记归组方式的字段 `propagation_backend` 会被管线代码固定写成 `current_runner`，不能用它判断是否使用了并查集，应查看 `union_find_` 开头的字段。
+- 归组时整张桶表会读进主进程的内存，大小随“文档数 × 段数”增长。10 万篇文档时约 19 MB。
