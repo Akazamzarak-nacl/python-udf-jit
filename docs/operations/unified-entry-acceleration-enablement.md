@@ -7,7 +7,7 @@
 | 目的 | 说明如何让三项加速在统一入口（`scripts/pipelines/run_primary_pipeline.py`）下生效：批式 UDF 的原生表达式替换、MinHash 去重的并查集归组，以及过滤器的进程池 |
 | 适用代码 | 分支 `feat/batch-udf-native-expression-and-minhash-union-find`，基于 `master` 的 `7055182a29c` |
 | 适用环境 | Python 3.14.3、Daft 0.7.2、Ray 2.55.0、PyArrow 22.0.0；管线仓库 volc_operator_sim（`8bd1ac5fe410`） |
-| 验证环境 | 204 服务器，`cross_arch` 的 42 核适配版，FineWeb-Edu 前 10 万行 |
+| 验证环境 | 204 服务器，按验收配置运行（`cross_arch` 档，168 核，168 个分区，内存数值按 204 的条件调小），FineWeb-Edu 前 10 万行 |
 | 状态 | 实验性；未经 python-udf-jit 维护者审查 |
 
 ## 2. 三项加速分别做什么
@@ -130,10 +130,12 @@ docker run --rm --network none --cpuset-cpus 0-383 --cpuset-mems 0-3 \
 验收基线（`baselines/v1/cases/kunpeng950/BM-TXT-02.md`）启动时通过 `--tuning` 传入调优参数。上面的命令没有带这些参数，MinHash 归组会在 Ray 集群上执行，比验收基线慢很多。要与验收基线的运行方式保持一致，把下面的内容保存为文件，并在启动命令的 `--profile cross_arch` 之后加上 `--tuning <这个文件>`：
 
 ```json
-{"env": {"VOLC_DEDUP_NATIVE_PROPAGATION": 1, "VOLC_DEDUP_NATIVE_THREADS": 42, "RAYON_NUM_THREADS": 42, "TOKIO_WORKER_THREADS": 42, "VOLC_PROCESS_UDF_OPS": "language_id_score_filter,perplexity_filter,download_file_mapper,image_shape_filter,image_aspect_ratio_filter,image_size_filter,image_blur_mapper,image_deduplicator,image_clip_vectorize_mapper,text_length_filter,alphanumeric_filter"}}
+{"profile": {"into_partitions": 168}, "env": {"VOLC_DEDUP_NATIVE_PROPAGATION": 1, "VOLC_DEDUP_NATIVE_THREADS": 168, "RAYON_NUM_THREADS": 168, "TOKIO_WORKER_THREADS": 168, "VOLC_PROCESS_UDF_OPS": "language_id_score_filter,perplexity_filter,download_file_mapper,image_shape_filter,image_aspect_ratio_filter,image_size_filter,image_blur_mapper,image_deduplicator,image_clip_vectorize_mapper,text_length_filter,alphanumeric_filter"}}
 ```
 
-其中三个线程数在验收基线里是 168，这里按 42 核适配版改成 42；其他参数与验收基线相同。在这种配置下，管线使用自己的本地归组，`UDFJIT_MINHASH_UNION_FIND` 不起作用，可以不设置。
+这份内容与验收基线第 5 节的调优参数相同。只有在核数不是 168 的机器上，才需要把三个线程数改成实际的核数（例如 42 核时改成 42，并把 `into_partitions` 也改成 42）。在这种配置下，管线使用自己的本地归组，`UDFJIT_MINHASH_UNION_FIND` 不起作用，可以不设置。
+
+204 无法完全满足验收基线的内存要求（1344 GiB 内存、600 GiB 对象存储，204 整机只有 753 GiB）。在 204 上按验收配置运行时，需要把档位配置里的 `total_gb` 和 `object_store_gb` 调小，并给容器设置内存上限；其余参数保持不变。
 
 ## 5. 确认生效
 
@@ -225,19 +227,30 @@ PYTHONPATH=src python3.14 -m unittest tests.unit.integration.daft_ray.test_legac
 
 ## 8. 性能数据
 
-测试条件：204 服务器，统一入口，`cross_arch` 的 42 核适配版（为适应 204 的内存，把核数和分区数从 168 调到 42），FineWeb-Edu 前 10 万行。
+**按验收配置运行。** 配置取自验收文档（`baselines/v1/cases/kunpeng950/BM-TXT-02.md`）：`cross_arch` 档，168 核，168 个分区，调优参数与文档相同（MinHash 归组在本地子进程执行，四个过滤器都按分区起子进程，线程数为 168）。任务文件没有改动。下表是 204 上各次运行的平均值。
 
-**按验收文档的调优参数运行。** 验收基线（`baselines/v1/cases/kunpeng950/BM-TXT-02.md`）启动时带有调优参数：MinHash 归组在本地子进程执行，四个过滤器都按分区起子进程，并指定了线程数。在 204 上把这些参数按 42 核适配后（`--tuning`，内容见第 4 节末尾），结果如下，是各次运行的平均值。
+| 配置 | 运行次数 | 总耗时 | 清洗和过滤 | MinHash 签名 | LSH 分桶 | 连通分量传播 | 切分与写出 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 不启用加速（`UDFJIT_MODE=off`） | 2 | 192.0 秒 | 173.5 秒 | 0.6 秒 | 4.0 秒 | 1.6 秒 | 4.9 秒 |
+| 全部启用（第 4 节的配置） | 3 | 78.4 秒 | 60.4 秒 | 0.6 秒 | 4.0 秒 | 1.7 秒 | 4.9 秒 |
+
+- 全部启用后整体快 2.45 倍，收益来自清洗和过滤这一段（173.5 秒降到 60.4 秒）。五次运行的输出逐行相同，都是 99879 行。
+- 这组运行与验收文档有以下几项不同，都是 204 的条件限制造成的：
+  - 数据是 FineWeb-Edu 的前 10 万行。验收文档使用 1000 万行，204 上没有这份数据。
+  - 内存数值调小了。验收文档要求 1344 GiB 内存和 600 GiB 对象存储，204 整机只有 753 GiB。运行时档位配置里的 `total_gb` 设为 40、`object_store_gb` 设为 20，容器内存上限为 45 GiB。
+  - 硬件是 x86 主机，不是鲲鹏 950；容器里的 Python 是 3.14，验收文档是 3.11.18。
+  - 管线代码取自远端 master 分支。验收文档记录的提交 `c2fbd71` 不在公开的远端仓库里。
+- 10 万行数据分成 168 个分区后，每个分区只有约 600 行。清洗阶段的时间主要花在每个分区固定要付出的开销上，所以在 168 个分区上比在 42 个分区上更慢（173.5 秒对 45.6 秒）。在 1000 万行数据上，各阶段的占比会不同，这组数据不能直接换算。
+
+**按 42 核适配版运行（调优参数中的线程数也按 42 核适配）。**
 
 | 配置 | 运行次数 | 总耗时 | 清洗和过滤 | MinHash 归组 |
 | --- | --- | --- | --- | --- |
 | 不启用加速（`UDFJIT_MODE=off`） | 1 | 58.5 秒 | 45.6 秒 | 1.1 秒 |
 | 全部启用（第 4 节的配置） | 3 | 50.7 秒 | 37.9 秒 | 1.1 秒 |
 
-- 在这种配置下，全部启用后整体快 1.15 倍，收益来自清洗和过滤这一段（45.6 秒降到 37.9 秒）。
-- 并查集归组在这种配置下不起作用：管线自己的本地归组开关（`VOLC_DEDUP_NATIVE_PROPAGATION=1`）优先，管线不会调用被替换的函数。归组保持管线自己的本地做法。
-- 四次运行的输出逐行相同，都是 99879 行。
-- 这些数据只对应 10 万行数据和 42 核适配版。验收基线使用 1000 万行数据和 168 核，进程启动和模型加载这类固定开销在那里的占比更小，收益需要重新测量。
+- 全部启用后整体快 1.15 倍，收益来自清洗和过滤这一段（45.6 秒降到 37.9 秒）。四次运行的输出逐行相同。
+- 并查集归组在这种配置下不起作用：管线自己的本地归组开关（`VOLC_DEDUP_NATIVE_PROPAGATION=1`）优先，管线不会调用被替换的函数。
 
 **不带调优参数运行。** 下面这组数据来自没有带调优参数的启动方式，列在这里作为对照。这时 MinHash 归组在 Ray 集群上执行，只有语言识别和困惑度两个过滤器按分区起子进程。
 
