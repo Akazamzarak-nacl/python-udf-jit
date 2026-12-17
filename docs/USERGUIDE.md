@@ -195,6 +195,15 @@ export UDFJIT_MODE=auto       # 自动加速
 
 设计与实测数据见 `docs/design/2026-12-16-minhash-dedup-union-find-hook.md`。
 
+### 可选：逐行执行的过滤器改用进程池
+
+`UDFJIT_FILTER_ACTOR_POOL=1` 让启动引导在管线导入 `runner.pipeline_builder` 之后，把构造过滤器的函数在内存里换成另一种写法：
+过滤器由逐行执行改为在常驻的进程池里执行，每一行仍然交给原来的过滤函数，保留的行不变。每个进程池的进程数由
+`UDFJIT_FILTER_ACTOR_POOL_SIZE` 指定，默认是 5。这个开关同样只在 `auto` 模式下生效。
+
+过滤器进程池的进程数与 mapper 进程池的进程数相加不能超过 CPU 数，所以它应当与原生表达式替换一起使用。
+详见 `docs/design/2026-12-17-filter-actor-pool.md`。
+
 ---
 
 ## 6. 怎么确认它生效了？

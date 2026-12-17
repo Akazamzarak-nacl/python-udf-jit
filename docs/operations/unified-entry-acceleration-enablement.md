@@ -4,16 +4,17 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 目的 | 说明如何让两项加速在统一入口（`scripts/pipelines/run_primary_pipeline.py`）下生效：批式 UDF 的原生表达式替换，以及 MinHash 去重的并查集归组 |
+| 目的 | 说明如何让三项加速在统一入口（`scripts/pipelines/run_primary_pipeline.py`）下生效：批式 UDF 的原生表达式替换、MinHash 去重的并查集归组，以及过滤器的进程池 |
 | 适用代码 | 分支 `feat/batch-udf-native-expression-and-minhash-union-find`，基于 `master` 的 `7055182a29c` |
 | 适用环境 | Python 3.14.3、Daft 0.7.2、Ray 2.55.0、PyArrow 22.0.0；管线仓库 volc_operator_sim（`8bd1ac5fe410`） |
 | 验证环境 | 204 服务器，`cross_arch` 的 42 核适配版，FineWeb-Edu 前 10 万行 |
 | 状态 | 实验性；未经 python-udf-jit 维护者审查 |
 
-## 2. 两项加速分别做什么
+## 2. 三项加速分别做什么
 
 - **原生表达式替换**：把与 Python UDF 语义相同的步骤换成 Daft 自带的运算。统一入口下 mapper 以批式 UDF 运行，本分支让替换在这种形态下也生效，并在原生计划执行成功后清除登记，避免 MinHash 去重后面的操作把清洗链重跑一遍。
 - **MinHash 并查集归组**：去重的“归组”一步默认在 Ray 集群上按轮执行，是整条管线最耗时的部分。本分支在运行时把它换成并查集，分组结果不变，管线仓库的文件不需要修改。
+- **过滤器进程池**：Daft 为逐行执行的每个过滤任务启动新的 Python 进程，语言识别和困惑度两个过滤器还要在新进程里重新加载模型。本分支让过滤器在常驻的进程池里执行，模型只加载一次，每一行仍然交给原来的过滤函数。
 
 ## 3. 开关一览
 
@@ -21,7 +22,7 @@
 
 | 环境变量 | 取值 | 作用 | 不设置时 |
 | --- | --- | --- | --- |
-| `UDFJIT_MODE` | `auto` | 总开关。两项加速都只在 `auto` 模式下生效 | `off`，全部不生效 |
+| `UDFJIT_MODE` | `auto` | 总开关。三项加速都只在 `auto` 模式下生效 | `off`，全部不生效 |
 | `UDFJIT_MANIFEST_PATH` | 清单文件的路径 | `auto` 模式需要的兼容性清单，路径必须是容器内能访问的路径 | 未设置时钩子不安装 |
 | `UDFJIT_COLUMNAR` | `1` 或 `native-expr` | 启用原生表达式替换 | `0`，不替换 |
 | `UDFJIT_FINEWEB_LINKS_LOWERING` | `1` | 允许替换“去链接” | `0`，该步骤保留 Python |
@@ -29,6 +30,8 @@
 | `UDFJIT_JOIN_TRANSLATE_LOWERING` | `1` | 允许替换“空白规范化”（Data-Juicer 官方实现） | `0`，该步骤保留 Python |
 | `UDFJIT_FINEWEB_LANGUAGE_ID_LOWERING` | `1` | 允许替换“语言识别过滤” | `0`，该步骤保留 Python |
 | `UDFJIT_MINHASH_UNION_FIND` | `1` | MinHash 归组改用并查集 | `0`，使用管线的默认做法 |
+| `UDFJIT_FILTER_ACTOR_POOL` | `1` | 逐行执行的 Python 过滤器改为在常驻进程池里执行，模型只加载一次 | `0`，过滤器保持逐行执行 |
+| `UDFJIT_FILTER_ACTOR_POOL_SIZE` | 正整数 | 每个过滤器进程池的进程数 | `5` |
 | `UDFJIT_COLUMNAR_DIAGNOSTIC_DIR` | 一个可写的目录 | 把替换计划的计数写到这个目录，用于确认替换生效 | 不记录 |
 | `UDFJIT_DIAGNOSTICS` | `off` | 关闭深度诊断。测量性能时保持关闭 | `off` |
 | `PYTHONJITUDFDIAGNOSTICS` | `0` | 同上，工作进程一侧的开关 | 不设置 |
@@ -82,6 +85,7 @@ export UDFJIT_FINEWEB_COPYRIGHT_LOWERING=1
 export UDFJIT_JOIN_TRANSLATE_LOWERING=1
 export UDFJIT_FINEWEB_LANGUAGE_ID_LOWERING=1
 export UDFJIT_MINHASH_UNION_FIND=1
+export UDFJIT_FILTER_ACTOR_POOL=1
 export UDFJIT_DIAGNOSTICS=off
 export PYTHONJITUDFDIAGNOSTICS=0
 ```
@@ -108,7 +112,7 @@ docker run --rm --network none --cpuset-cpus 0-383 --cpuset-mems 0-3 \
   -e UDFJIT_MODE -e UDFJIT_COLUMNAR -e UDFJIT_MANIFEST_PATH \
   -e UDFJIT_FINEWEB_LINKS_LOWERING -e UDFJIT_FINEWEB_COPYRIGHT_LOWERING \
   -e UDFJIT_JOIN_TRANSLATE_LOWERING -e UDFJIT_FINEWEB_LANGUAGE_ID_LOWERING \
-  -e UDFJIT_MINHASH_UNION_FIND -e UDFJIT_DIAGNOSTICS -e PYTHONJITUDFDIAGNOSTICS \
+  -e UDFJIT_MINHASH_UNION_FIND -e UDFJIT_FILTER_ACTOR_POOL -e UDFJIT_DIAGNOSTICS -e PYTHONJITUDFDIAGNOSTICS \
   -e UDFJIT_COLUMNAR_DIAGNOSTIC_DIR=/work/don102/ua/run/diag \
   python-udf-jit-volc:u13-stock-ft -lc \
   "python3.14 scripts/pipelines/run_primary_pipeline.py text --profile cross_arch --out-dir /work/don102/ua/run/out"
@@ -156,6 +160,25 @@ PY
 
 以 `_plans` 结尾的字段是各类替换计划的数量，守卫检查的次数应与计划总数相同，回退重建应为 0。
 
+语言识别过滤的开关 `UDFJIT_FINEWEB_LANGUAGE_ID_LOWERING` 只对管线自带的简易语言识别实现生效。统一入口使用的任务文件设置了 `official_text_ops: true`，这时语言识别过滤调用 fastText 模型，没有对应的原生表达式，开关打开也不会被替换。
+
+### 5.4 确认过滤器进程池已生效
+
+前提同 5.2。在 5.2 的脚本末尾加上一行：
+
+```bash
+python3 - <<'PY'
+import glob, json
+counters = {}
+for path in glob.glob("<诊断目录>/*.json"):
+    for key, value in json.load(open(path))["counters"].items():
+        counters[key] = counters.get(key, 0) + value
+print("进入进程池的过滤器个数:", counters.get("filter_actor_pool_udfs"))
+PY
+```
+
+在这条管线上应输出 3（字母数字比例、语言识别、困惑度三个过滤器）。
+
 ### 5.3 查看还剩几个 Python mapper 阶段
 
 ```bash
@@ -171,6 +194,7 @@ tr '\r' '\n' < <out>/pipeline.log | grep -m1 -o 'InMemoryScan->[^:]*DistributedA
 | --- | --- |
 | 两项加速全部关闭 | 去掉所有 `UDFJIT_` 变量，或把 `UDFJIT_MODE` 设为 `off` |
 | 只关闭并查集归组 | 去掉 `UDFJIT_MINHASH_UNION_FIND`，或把它设为 `0` |
+| 只关闭过滤器进程池 | 去掉 `UDFJIT_FILTER_ACTOR_POOL`，或把它设为 `0` |
 | 只关闭原生表达式替换 | 把 `UDFJIT_COLUMNAR` 设为 `0` |
 | 恢复某一个被替换的步骤 | 把对应的 `*_LOWERING` 变量设为 `0` |
 
@@ -183,10 +207,11 @@ tr '\r' '\n' < <out>/pipeline.log | grep -m1 -o 'InMemoryScan->[^:]*DistributedA
 ```bash
 cd <udfjit>
 PYTHONPATH=src python3.14 -m unittest tests.unit.integration.daft_ray.test_minhash_union_find -v
+PYTHONPATH=src python3.14 -m unittest tests.unit.integration.daft_ray.test_filter_actor_pool -v
 PYTHONPATH=src python3.14 -m unittest tests.unit.integration.daft_ray.test_legacy_batch_native_expression -v
 ```
 
-这两个文件是基于 `unittest` 的测试，不需要安装 pytest。第二个文件安装捕获层钩子，需要在前面表格所列的锁定环境中运行。
+这三个文件是基于 `unittest` 的测试，不需要安装 pytest。第二个和第三个文件需要 Daft，第三个还安装捕获层钩子，需要在前面表格所列的锁定环境中运行。
 
 ## 8. 性能数据
 
@@ -195,11 +220,13 @@ PYTHONPATH=src python3.14 -m unittest tests.unit.integration.daft_ray.test_legac
 | 配置 | 运行次数 | 总耗时 | 清洗和过滤 | MinHash 归组 |
 | --- | --- | --- | --- | --- |
 | 不启用加速（`UDFJIT_MODE=off`） | 2 | 406.1 秒 | 60.5 秒 | 325.7 秒 |
-| 全部启用（第 4 节的配置） | 3 | 77.0 秒 | 64.5 秒 | 0.6 秒 |
+| 全部启用，但不打开过滤器进程池 | 3 | 77.0 秒 | 64.5 秒 | 0.6 秒 |
+| 全部启用（第 4 节的配置） | 3 | 45.6 秒 | 33.2 秒 | 0.6 秒 |
 
-- 全部启用时整体快 5.3 倍。收益全部来自 MinHash 归组方式的改变；清洗和过滤这一段没有变快（60.5 秒变成 64.5 秒）。
+- 全部启用时整体快 8.9 倍。其中 MinHash 归组从 325.7 秒降到 0.6 秒；清洗和过滤从 60.5 秒降到 33.2 秒，这一段的收益来自过滤器进程池。
+- 如果不打开过滤器进程池，清洗和过滤这一段不会变快（60.5 秒变成 64.5 秒）：原生表达式替换只缩短了 mapper 阶段，而这一段的大部分时间花在逐行执行的过滤器反复启动进程、重新加载模型上。
 - 全部启用时生效的替换计划共 6 个：去 HTML、去链接、去版权、标点规范化、空白规范化和长度过滤。执行计划第一个阶段里的 Python mapper 阶段从 7 个减到 2 个，剩下的是去邮箱和 Unicode 修复。
-- 语言识别过滤的开关 `UDFJIT_FINEWEB_LANGUAGE_ID_LOWERING` 虽然打开，这一步在这条管线上没有被替换。
+- 语言识别过滤的开关虽然打开，这一步在这条管线上没有被替换，原因见 5.2。
 - 五次运行（不启用 2 次、全部启用 3 次）的输出逐行相同，都是 99879 行。
 - 本文第 5 节和第 7 节的命令已经在 204 上按文档执行过一遍，输出与文中描述一致。
 
@@ -208,5 +235,6 @@ PYTHONPATH=src python3.14 -m unittest tests.unit.integration.daft_ray.test_legac
 - 42 核适配版不是正式档的原始数值。168 核的配置在 204 上会因为宿主机内存不足而无法完成，所以没有 168 核的数据。
 - 结果文件里标记归组方式的字段 `propagation_backend` 会被管线代码固定写成 `current_runner`，不能用它判断是否使用了并查集，应查看 `union_find_` 开头的字段。
 - 归组时整张桶表会读进主进程的内存，大小随“文档数 × 段数”增长。10 万篇文档时约 19 MB。
-- 原生表达式替换在这条管线上不会缩短清洗和过滤的时间，它的作用是让这些步骤不再调用 Python。这次测量里几乎全部的耗时收益都来自 MinHash 归组方式的改变。
+- 过滤器进程池应当与原生表达式替换一起使用。过滤器进程池的进程数和 mapper 进程池的进程数相加不能超过 CPU 数，否则作业会报 `UDF actors failed to start within 120 seconds`。打开全部原生表达式替换后，这条管线在 42 核上一共使用 30 个进程；如果关闭原生表达式替换，需要把 `UDFJIT_FILTER_ACTOR_POOL_SIZE` 设为 1 才能运行，但清洗和过滤会变成约 101 秒，比不开还慢。
+- 过滤器进程池只在“mapper 进程池位于过滤器之前”的管线上验证过。
 - 这里的耗时数据只对应 10 万行数据和 42 核适配版。数据量或配置不同时，需要重新测量。
