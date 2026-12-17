@@ -9,14 +9,20 @@ every filter with ``_make_filter_udf``, a row-level function around the filter c
 With ``UDFJIT_FILTER_ACTOR_POOL=1`` the environment bootstrap replaces that factory in
 memory: a filter becomes a batch ``@daft.udf`` with ``use_process=True`` and a pool of
 ``UDFJIT_FILTER_ACTOR_POOL_SIZE`` actors (default 5) that stay alive for the stage, so
-each actor loads its models once. Nulls stay nulls, so ``where`` keeps the same rows.
-No file of the pipeline repository is modified.
+each actor loads its models once. Every row is passed to the filter exactly as before,
+so ``where`` keeps the same rows. No file of the pipeline repository is modified.
+
+The actors of the filter pools add to the actors of the mapper pools. Daft fails with
+``UDF actors failed to start within 120 seconds`` when the total exceeds the cluster's
+CPU budget, so lower ``UDFJIT_FILTER_ACTOR_POOL_SIZE`` when many mapper pools remain.
+With every native-expression replacement enabled, the FineWeb text pipeline keeps two
+mapper pools (10 actors) and fits four filter pools of 5 (30 actors in total) on 42 CPUs.
 
 The switch follows ``UDFJIT_MODE`` and only takes effect in ``auto`` mode. The pipeline
-keeps filters row-level because a filter that is the first actor-pool stage of a plan
-hangs in Daft 0.7.2 (see the docstring of ``_make_filter_udf``). Use this switch only
-when at least one mapper actor pool precedes the filters, as the FineWeb text pipeline
-does.
+keeps filters row-level because its authors saw ``where(actor_udf)`` hang when the
+filter is the first actor stage of a plan in Daft 0.7.2 (see the docstring of
+``_make_filter_udf``). This replacement was only verified with mapper actor pools
+preceding the filters, as the FineWeb text pipeline has.
 """
 from __future__ import annotations
 
@@ -51,8 +57,9 @@ def filter_actor_pool_size() -> int:
 def make_batch_filter_udf(fn, *, pool_size: int = DEFAULT_POOL_SIZE) -> Any:
     """Wrap a per-row predicate ``fn(text) -> bool`` as a batch UDF with an actor pool.
 
-    Each element is passed to ``fn`` unchanged and in order; a null input stays null,
-    exactly as with the row-level function Daft builds for ``@daft.func``.
+    Every element is passed to ``fn`` unchanged and in order, nulls included: the
+    row-level function Daft builds for ``@daft.func`` also calls ``fn`` for a null
+    input, so both forms return or raise the same way for every row.
     """
 
     import daft
@@ -66,7 +73,7 @@ def make_batch_filter_udf(fn, *, pool_size: int = DEFAULT_POOL_SIZE) -> Any:
         values = series.to_pylist() if hasattr(series, "to_pylist") else list(series)
         if not values:
             return []
-        return [fn(value) if value is not None else None for value in values]
+        return [fn(value) for value in values]
 
     if os.environ.get("UDFJIT_COLUMNAR_DIAGNOSTIC_DIR", "").strip():
         from python_udf_jit.integration.daft_ray.columnar import (

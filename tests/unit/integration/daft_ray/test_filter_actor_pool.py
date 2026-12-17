@@ -39,7 +39,7 @@ from python_udf_jit.integration.daft_ray.filter_actor_pool import (
 
 
 def has_letter_a(text: str) -> bool:
-    return "a" in text
+    return text is not None and "a" in text
 
 
 @unittest.skipIf(daft is None, "Daft is not importable")
