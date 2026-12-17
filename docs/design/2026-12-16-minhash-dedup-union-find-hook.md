@@ -127,7 +127,7 @@ Data-Juicer 1.5.2 的去重算子 `DocumentMinhashDeduplicator`（`data_juicer/o
 
 ## 6.1 单元测试
 
-`tests/unit/integration/daft_ray/test_minhash_union_find.py` 共 10 个测试，在 204 的容器里（Daft 0.7.2）全部通过：
+`tests/unit/integration/daft_ray/test_minhash_union_find.py` 共 11 个测试，在 204 的容器里（Daft 0.7.2）全部通过：
 
 - 归组：经过多个桶相连的文档得到同一个代表；只有一篇文档的桶不合并；文档编号不连续、行序打乱时代表仍是编号最小者；
   与参考的标签传播在随机桶表上逐篇一致；桶表缺少列时报错。
@@ -136,31 +136,49 @@ Data-Juicer 1.5.2 的去重算子 `DocumentMinhashDeduplicator`（`data_juicer/o
   并且不导入 Daft、NumPy 或 Ray；
   管线模块被导入后，函数恰好被替换一次。
 
-同一目录下原有的测试全部通过（193 个）；`test_language_helper` 的收集错误在基线中已经存在。
+同一目录下原有的测试全部通过（196 个）；`test_language_helper` 的收集错误在基线中已经存在。
 
 ## 6.2 端到端
 
-统一入口、`cross_arch` 的 42 核适配版、关闭捕获层、10 万行数据：
+统一入口、`cross_arch` 的 42 核适配版、10 万行数据。
 
-| 归组的做法 | 归组耗时 | 总耗时 | 输出 |
-| --- | --- | --- | --- |
-| 默认：在 Ray 集群上做标签传播 | 326.3 秒（两次平均） | 398.9 秒（两次平均） | 99879 行 |
-| 管线自带的本地归组开关 | 1.2 秒 | 74.6 秒 | 与默认相同 |
-| 并查集运行时替换（`UDFJIT_MINHASH_UNION_FIND=1`） | 0.6 秒 | 70.5 秒 | 与默认相同 |
+- 优化前：关闭捕获层（`UDFJIT_MODE=off`），运行 2 次。
+- 优化后：`UDFJIT_MODE=auto`、`UDFJIT_COLUMNAR=1`、四个实验性替换开关（`UDFJIT_FINEWEB_LINKS_LOWERING`、
+  `UDFJIT_FINEWEB_COPYRIGHT_LOWERING`、`UDFJIT_JOIN_TRANSLATE_LOWERING`、`UDFJIT_FINEWEB_LANGUAGE_ID_LOWERING`）
+  和 `UDFJIT_MINHASH_UNION_FIND` 都设为 `1`，运行 3 次。
 
-输出按文档编号排序后计算内容摘要，三种做法的摘要相同。并查集本身的统计为：文档 99910 篇，桶记录 799280 行，
-需要合并的桶 156 个，编号发生变化的文档 31 篇。
+下表是各次的平均值。
+
+| 配置 | 总耗时 | 清洗和过滤 | MinHash 全部三步 | 其中归组 | 文本切分 + 写入 Lance |
+| --- | --- | --- | --- | --- | --- |
+| 优化前 | 406.1 秒 | 60.5 秒 | 327.6 秒 | 325.7 秒 | 11.8 秒 |
+| 优化后 | 77.0 秒 | 64.5 秒 | 2.6 秒 | 0.6 秒 | 4.1 秒 |
+
+优化后整体快 5.3 倍，收益全部来自归组方式的改变。清洗和过滤没有变快（60.5 秒变成 64.5 秒），与
+`2026-12-15-legacy-batch-udf-native-expression.md` 第 6.3 节的结论一致：批式执行下，原生表达式替换不缩短清洗链的耗时。
+
+优化后生效的替换计划共 6 个：正则替换 3 个（去 HTML、去链接、去版权），字符替换 1 个（标点规范化），
+`join_translate` 1 个（空白规范化），长度过滤 1 个。守卫检查 6 次，回退重建 0 次。执行计划第一个阶段里的 actor 池
+mapper 阶段从 7 个减到 2 个，剩下的是去邮箱和 Unicode 修复。语言识别过滤的开关虽然打开，但这一步没有被替换
+（对应的计划计数为 0）。
+
+五次运行的输出相同：按文档编号排序后计算内容摘要，优化前 2 次和优化后 3 次的摘要一致，都是 99879 行。
+并查集本身的统计为：文档 99910 篇，桶记录 799280 行，需要合并的桶 156 个，编号发生变化的文档 31 篇。
+
+作为对照，管线自带的本地归组开关（`VOLC_DEDUP_NATIVE_PROPAGATION=1`）此前单独测过一次：归组 1.2 秒，总耗时 74.6 秒，
+输出与默认做法相同。
 
 # 7 局限
 
-1. 替换依赖管线模块 `runner.minhash_lsh` 的函数名和桶表的列名。管线改变这些约定时，替换会报错而不是静默失效。
+1. 替换依赖管线模块 `runner/minhash_lsh` 的函数名和桶表的列名。管线改变这些约定时，替换会报错而不是静默失效。
 2. 归组时整张桶表要读进主进程的内存，大小随“文档数 × 段数”增长。
-3. 只在 10 万行数据、42 核适配版上做过一次端到端验证；没有在更多数据量和正式档配置上测量。
+3. 端到端测量只在 10 万行数据、42 核适配版上进行（优化前 2 次、优化后 3 次）；没有在更多数据量和正式档配置上测量。
 4. 改动未经 python-udf-jit 维护者审查。
 
 # 8 依据
 
-- 代码：python-udf-jit 提交 `952ec18`；`src/python_udf_jit/bootstrap.py`、`src/python_udf_jit/integration/daft_ray/minhash_union_find.py`。
+- 代码：python-udf-jit 分支 `feat/batch-udf-native-expression-and-minhash-union-find`；`src/python_udf_jit/bootstrap.py`、
+  `src/python_udf_jit/integration/daft_ray/minhash_union_find.py`。
 - 管线：volc_operator_sim 提交 `8bd1ac5fe410`，`runner/minhash_lsh.py`、`runner/native_propagation.py`。
 - Data-Juicer：版本 1.5.2，`data_juicer/ops/deduplicator/document_minhash_deduplicator.py`、`data_juicer/ops/common/helper_func.py`。
 - 需求与实验记录：Multica DON-103。
