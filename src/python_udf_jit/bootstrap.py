@@ -124,18 +124,40 @@ def install_minhash_union_find_hook() -> PostImportHook | None:
     return install_post_import_hook(TARGET_MODULE, _install_minhash_union_find)
 
 
+def _install_filter_actor_pool(module: ModuleType) -> None:
+    from python_udf_jit.integration.daft_ray.filter_actor_pool import (
+        install_filter_actor_pool,
+    )
+
+    install_filter_actor_pool(module)
+
+
+def install_filter_actor_pool_hook() -> PostImportHook | None:
+    """Hook ``runner.pipeline_builder`` when ``UDFJIT_FILTER_ACTOR_POOL=1``, else ``None``."""
+
+    from python_udf_jit.integration.daft_ray.filter_actor_pool import (
+        TARGET_MODULE,
+        filter_actor_pool_requested,
+    )
+
+    if not filter_actor_pool_requested():
+        return None
+    return install_post_import_hook(TARGET_MODULE, _install_filter_actor_pool)
+
+
 def bootstrap_from_environment() -> PostImportHook | None:
     """Lightweight `.pth` entry: never import Daft/Ray in off mode or eagerly.
 
-    Returns the Daft hook, which is ``None`` in ``off`` mode. When
-    ``UDFJIT_MINHASH_UNION_FIND=1`` is set as well, the MinHash union-find hook
-    is installed too, but only in ``auto`` mode: like the rest of the runtime it
-    does nothing in ``off`` and ``observe``. The entry only registers
-    post-import hooks and imports neither Daft nor NumPy.
+    Returns the Daft hook, which is ``None`` in ``off`` mode. Two more hooks follow
+    ``UDFJIT_MODE`` as well and only install in ``auto`` mode:
+    ``UDFJIT_MINHASH_UNION_FIND=1`` hooks the MinHash grouping and
+    ``UDFJIT_FILTER_ACTOR_POOL=1`` hooks the pipeline's filter factory. The entry
+    only registers post-import hooks and imports neither Daft nor NumPy.
     """
 
     daft_hook = None
     if os.environ.get("UDFJIT_MODE", "off") != "off":
         daft_hook = install_post_import_hook("daft", _install_daft_hooks)
     install_minhash_union_find_hook()
+    install_filter_actor_pool_hook()
     return daft_hook

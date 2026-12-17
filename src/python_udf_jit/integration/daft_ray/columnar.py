@@ -87,6 +87,7 @@ class ColumnarRuntimeCounters:
     native_expression_null_guard_batches: int = 0
     native_expression_null_guard_rows: int = 0
     native_expression_null_guard_misses: int = 0
+    filter_actor_pool_udfs: int = 0
 
 
 _COUNTERS = ColumnarRuntimeCounters()
@@ -209,6 +210,14 @@ def record_native_expression_null_guard(*, rows: int, null_miss: bool) -> None:
     _COUNTERS.native_expression_null_guard_rows += rows
     if null_miss:
         _COUNTERS.native_expression_null_guard_misses += 1
+    _flush_diagnostic_snapshot()
+
+
+def record_filter_actor_pool_udf() -> None:
+    """Record one filter that was built as a batch UDF with a process actor pool."""
+
+    _process_identity()
+    _COUNTERS.filter_actor_pool_udfs += 1
     _flush_diagnostic_snapshot()
 
 
