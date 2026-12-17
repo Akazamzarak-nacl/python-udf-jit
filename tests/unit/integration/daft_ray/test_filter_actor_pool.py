@@ -35,11 +35,26 @@ from python_udf_jit.integration.daft_ray.filter_actor_pool import (
     filter_actor_pool_size,
     install_filter_actor_pool,
     make_batch_filter_udf,
+    natively_lowerable_filter,
 )
 
 
 def has_letter_a(text: str) -> bool:
     return text is not None and "a" in text
+
+
+def length_ok(text: str, *, min_len: int = 5, max_len: int = 100000) -> bool:
+    n = len(text)
+    return min_len <= n <= max_len
+
+
+def pipeline_length_filter(text: str) -> bool:
+    """The shape ``make_text_length_filter`` builds: a closure around a helper."""
+    return length_ok(text, min_len=5, max_len=100000)
+
+
+def pipeline_ratio_filter(text: str) -> bool:
+    return sum(character.isalnum() for character in text) >= 3
 
 
 @unittest.skipIf(daft is None, "Daft is not importable")
@@ -121,6 +136,26 @@ class FilterActorPoolSwitchTest(unittest.TestCase):
 
         self.assertFalse(install_filter_actor_pool(module))
         self.assertEqual(["other"], list(vars(module)))
+
+    def test_natively_lowerable_filters_keep_the_pipeline_factory(self):
+        environment = {ENV_FILTER_ACTOR_POOL: "1", "UDFJIT_COLUMNAR": "native-expr"}
+        with mock.patch.dict("os.environ", environment, clear=False):
+            self.assertTrue(natively_lowerable_filter(pipeline_length_filter))
+            self.assertFalse(natively_lowerable_filter(pipeline_ratio_filter))
+
+            module = SimpleNamespace(
+                **{TARGET_FUNCTION: lambda fn, use_process=False: "row-level"}
+            )
+            self.assertTrue(install_filter_actor_pool(module))
+
+            factory = getattr(module, TARGET_FUNCTION)
+            self.assertEqual("row-level", factory(pipeline_length_filter))
+
+    def test_no_filter_is_left_row_level_without_native_expressions(self):
+        with mock.patch.dict("os.environ", {}, clear=False):
+            os.environ.pop("UDFJIT_COLUMNAR", None)
+
+            self.assertFalse(natively_lowerable_filter(pipeline_length_filter))
 
     def test_bootstrap_registers_the_hook_only_in_auto_mode(self):
         for mode, expected in (("auto", True), ("observe", False)):

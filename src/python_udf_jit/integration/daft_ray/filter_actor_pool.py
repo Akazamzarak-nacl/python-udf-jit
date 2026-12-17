@@ -12,6 +12,10 @@ memory: a filter becomes a batch ``@daft.udf`` with ``use_process=True`` and a p
 each actor loads its models once. Every row is passed to the filter exactly as before,
 so ``where`` keeps the same rows. No file of the pipeline repository is modified.
 
+A filter that the capture layer can lower to a native expression (with
+``UDFJIT_COLUMNAR`` set), such as the text length filter, is left in its row-level form
+so that lowering still happens; only the remaining filters join an actor pool.
+
 The actors of the filter pools add to the actors of the mapper pools. Daft fails with
 ``UDF actors failed to start within 120 seconds`` when the total exceeds the cluster's
 CPU budget, so lower ``UDFJIT_FILTER_ACTOR_POOL_SIZE`` when many mapper pools remain.
@@ -84,16 +88,54 @@ def make_batch_filter_udf(fn, *, pool_size: int = DEFAULT_POOL_SIZE) -> Any:
     return udf
 
 
+def natively_lowerable_filter(fn) -> bool:
+    """``True`` when the capture layer can replace this filter with a native expression.
+
+    Mirrors the ``bool`` branch of the capture layer's row-level lowering. Such a
+    filter keeps the row-level form the pipeline builds, so the capture layer lowers
+    it to a native expression, instead of joining an actor pool.
+    """
+
+    if os.environ.get("UDFJIT_COLUMNAR", "0") not in {"1", "native-expr"}:
+        return False
+    try:
+        from python_udf_jit.compiler.vector_predicate import (
+            VectorPredicateCaptureError,
+            capture_language_id_score_predicate,
+            capture_string_length_predicate,
+        )
+        from python_udf_jit.integration.daft_ray.control import (
+            _fineweb_experimental_plan_enabled,
+        )
+        from python_udf_jit.integration.daft_ray.typed_loop_worker import (
+            resolve_typed_loop_callable,
+        )
+
+        resolved = resolve_typed_loop_callable(fn)
+        try:
+            plan = capture_string_length_predicate(
+                resolved.function, bound_arguments=resolved.bound_arguments
+            )
+        except VectorPredicateCaptureError:
+            plan = capture_language_id_score_predicate(
+                resolved.function, bound_arguments=resolved.bound_arguments
+            )
+        return _fineweb_experimental_plan_enabled(plan)
+    except Exception:
+        return False
+
+
 def install_filter_actor_pool(module: ModuleType) -> bool:
     """Replace ``_make_filter_udf`` on ``module``; ``False`` when it is absent."""
 
-    if not callable(getattr(module, TARGET_FUNCTION, None)):
+    original = getattr(module, TARGET_FUNCTION, None)
+    if not callable(original):
         return False
-    setattr(
-        module,
-        TARGET_FUNCTION,
-        lambda fn, use_process=False: make_batch_filter_udf(
-            fn, pool_size=filter_actor_pool_size()
-        ),
-    )
+
+    def make_filter_udf(fn, use_process: bool = False):
+        if natively_lowerable_filter(fn):
+            return original(fn, use_process)
+        return make_batch_filter_udf(fn, pool_size=filter_actor_pool_size())
+
+    setattr(module, TARGET_FUNCTION, make_filter_udf)
     return True
