@@ -57,7 +57,9 @@ class BatchFilterUdfTest(unittest.TestCase):
             make_batch_filter_udf(has_letter_a, pool_size=2)(daft.col("text"))
         ).to_pydict()["id"]
 
-        self.assertEqual([0, 3], row_level)  # the null and the empty text are dropped
+        # "alpha", "Beta" and "gamma a" contain an "a"; the null, the empty text and
+        # "no letter" are dropped
+        self.assertEqual([0, 1, 3], row_level)
         self.assertEqual(row_level, pooled)
 
     def test_records_one_diagnostic_counter_per_built_filter(self):
