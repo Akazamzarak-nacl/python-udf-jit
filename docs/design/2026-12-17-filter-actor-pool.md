@@ -31,9 +31,11 @@ Python UDF JIT、启动引导、过滤器、行级 UDF、进程池、actor pool�
 
 ## Abstract 摘要
 
-Daft 0.7.2 为行级 `@daft.func` 的每个任务启动一个新的 Python 进程。FineWeb 文本管线的四个过滤器都是行级函数，
-其中一个调用 fastText 模型，一个调用 KenLM 模型。于是清洗和过滤这一段的大部分时间花在反复启动进程、
-重新导入库和重新加载模型上，替换 mapper 的 Python 计算并不能缩短它。
+Daft 0.7.2 对设置了 `use_process=True` 的 UDF，为每个分区任务启动一个新的 Python 进程；普通的行级 `@daft.func`
+在执行该任务的进程里运行，不另起进程。FineWeb 文本管线把语言识别过滤（调用 fastText 模型）和困惑度过滤
+（调用 KenLM 模型）设置为 `use_process=True`，长度过滤和字母数字比例过滤没有设置。
+于是清洗和过滤这一段的大部分时间花在为这两个过滤器反复启动进程、重新导入库和重新加载模型上，
+替换 mapper 的 Python 计算并不能缩短它。
 本文说明一个可选的运行时替换：设置 `UDFJIT_FILTER_ACTOR_POOL=1` 后，启动引导在管线导入
 `runner.pipeline_builder` 时替换它的过滤器工厂函数，使过滤器改为带常驻进程池的批式 UDF。
 每一行仍然交给原来的过滤函数，保留的行不变。
@@ -48,10 +50,23 @@ Daft 0.7.2 为行级 `@daft.func` 的每个任务启动一个新的 Python 进�
 | mapper 阶段 | 约 27 秒 | 约 13 秒 | 一个协调进程占满一个核，另有少量短命的 Python 工作进程 |
 | 过滤器阶段 | 约 24 秒 | 约 45 秒 | 先后两三批、每批二十多个新启动的 Python 工作进程，每个占用 3 到 4 GB 内存 |
 
-替换 mapper 只缩短了第一个阶段。第二个阶段与 mapper 无关：Daft 的 `UdfHandle` 为每个行级 UDF 任务
-启动一个 `daft.execution.udf_worker` 子进程（`daft/execution/udf.py`），任务结束进程即退出。
+替换 mapper 只缩短了第一个阶段。第二个阶段与 mapper 无关：Daft 的 `UdfHandle` 为每个 `use_process=True` 的
+UDF 任务启动一个 `daft.execution.udf_worker` 子进程（`daft/execution/udf.py`），任务结束进程即退出。
 每个新进程都要重新导入库，过滤器函数第一次被调用时还要重新加载 fastText 或 KenLM 模型。
 这两次采样中过滤器阶段相差约 20 秒，比 mapper 阶段节省的十几秒还大，所以这一段的总耗时没有下降。
+
+哪一种 UDF 会另起进程，用一个小实验做过核对（Ray 运行器，16 行数据分成 8 个分区，UDF 返回所在进程的进程号）：
+
+| UDF 的写法 | 用到的进程数 |
+| --- | --- |
+| 行级 `@daft.func`，不设置 `use_process` | 1 |
+| 行级 `@daft.func`，设置 `use_process=True` | 8，每个分区一个 |
+| 批式 `@daft.udf`，不设置 `use_process` | 1 |
+| 批式 `@daft.udf`，设置 `use_process=True` 和 `concurrency=2` | 2 |
+
+这些数字来自一次实验，只用来区分四种写法。管线的结果文件记录了每个过滤器的执行方式：语言识别过滤和困惑度过滤
+是 `use_process`，长度过滤和字母数字比例过滤是 `row`。管线仓库的基线说明把四个过滤器都写成“每个分区起一个子进程”，
+与结果文件的记录不完全一致，以结果文件为准。
 
 # 2 方案
 

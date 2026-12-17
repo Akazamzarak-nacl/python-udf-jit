@@ -1,10 +1,13 @@
-"""Run the row-level Python filters of a Daft-on-Ray pipeline in a process actor pool.
+"""Run the Python filters of a Daft-on-Ray pipeline in a process actor pool.
 
-Daft 0.7.2 starts a fresh Python process for every task of a row-level ``@daft.func``.
-A stage of 42 partitions therefore re-imports the libraries and reloads their models
-(fastText, KenLM, ...) in dozens of processes; on the FineWeb text pipeline that was the
-largest part of the cleaning and filtering segment. ``runner.pipeline_builder`` builds
-every filter with ``_make_filter_udf``, a row-level function around the filter callable.
+Daft 0.7.2 starts a fresh Python process (``daft.execution.udf_worker``) for every task
+of a UDF created with ``use_process=True``; a plain row-level ``@daft.func`` runs inside
+the worker process that executes the task. The FineWeb text pipeline builds its two
+model-backed filters, language identification (fastText) and perplexity (KenLM), with
+``use_process=True``, so every partition runs in a new process that imports the libraries
+and loads the models again. On the FineWeb text pipeline that was the largest part of
+the cleaning and filtering segment. ``runner.pipeline_builder`` builds every filter with
+``_make_filter_udf``, a row-level function around the filter callable.
 
 With ``UDFJIT_FILTER_ACTOR_POOL=1`` the environment bootstrap replaces that factory in
 memory: a filter becomes a batch ``@daft.udf`` with ``use_process=True`` and a pool of
