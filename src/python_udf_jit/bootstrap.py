@@ -187,6 +187,27 @@ def install_parallel_lance_sink_hook() -> PostImportHook | None:
     return install_post_import_hook(TARGET_MODULE, _install_parallel_lance_sink)
 
 
+def _install_least_loaded_dispatch(module: ModuleType) -> None:
+    from python_udf_jit.integration.daft_ray.actor_pool_dispatch import (
+        install_least_loaded_dispatch,
+    )
+
+    install_least_loaded_dispatch(module)
+
+
+def install_actor_pool_dispatch_hook() -> PostImportHook | None:
+    """Hook ``daft.execution.ray_actor_pool_udf`` when ``UDFJIT_ACTOR_POOL_DISPATCH`` asks for it."""
+
+    from python_udf_jit.integration.daft_ray.actor_pool_dispatch import (
+        TARGET_MODULE,
+        actor_dispatch_requested,
+    )
+
+    if not actor_dispatch_requested():
+        return None
+    return install_post_import_hook(TARGET_MODULE, _install_least_loaded_dispatch)
+
+
 def bootstrap_from_environment() -> PostImportHook | None:
     """Lightweight `.pth` entry: never import Daft/Ray in off mode or eagerly.
 
@@ -194,9 +215,11 @@ def bootstrap_from_environment() -> PostImportHook | None:
     ``UDFJIT_MODE`` as well and only install in ``auto`` mode:
     ``UDFJIT_MINHASH_UNION_FIND=1`` hooks the MinHash grouping on both of its paths
     (``runner.minhash_lsh`` and the pipeline's ``runner.native_propagation``),
-    ``UDFJIT_FILTER_ACTOR_POOL=1`` hooks the pipeline's filter factory, and
-    ``UDFJIT_LANCE_SINK_WORKERS=N`` (2 or more) hooks the Lance fragment writer. The
-    entry only registers post-import hooks and imports neither Daft nor Lance.
+    ``UDFJIT_FILTER_ACTOR_POOL=1`` hooks the pipeline's filter factory,
+    ``UDFJIT_LANCE_SINK_WORKERS=N`` (2 or more) hooks the Lance fragment writer, and
+    ``UDFJIT_ACTOR_POOL_DISPATCH=least-loaded`` hooks the task dispatch of Daft's
+    actor pools. The entry only registers post-import hooks and imports neither
+    Daft nor Lance.
     """
 
     daft_hook = None
@@ -206,4 +229,5 @@ def bootstrap_from_environment() -> PostImportHook | None:
     install_minhash_union_find_native_hook()
     install_filter_actor_pool_hook()
     install_parallel_lance_sink_hook()
+    install_actor_pool_dispatch_hook()
     return daft_hook
