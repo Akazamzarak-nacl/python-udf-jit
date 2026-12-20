@@ -105,25 +105,27 @@ DAFT_V0_7_2_OBJECTREF_TARGET = ObjectRefBridgeTarget(
         ("plan_id", "POSITIONAL_OR_KEYWORD"),
         ("_ray_trace_ctx", "KEYWORD_ONLY"),
     ),
+    # Canonical AST fingerprints of the Daft 0.7.2 Flotilla sources; identical on Python
+    # 3.14.3 and 3.11.18.
     run_plan_fingerprint=(
-        "5edd09dfa1c01d6d674f972f96f1c303a"
-        "0958967a0d5c3f2d2641aa8d6116d67"
+        "6e12fe1b26840a1f3f9fd77fbc9843fe"
+        "d82515100f468f30881a8c5a9cfebd52"
     ),
     submit_task_fingerprint=(
-        "9ead1d6619a29b6e277d8803ac000fb7"
-        "1089447579a75af5e53a2ea37835ac30"
+        "d27529a506f510dc8df0085b06927436"
+        "86ce714cf29d3c36c1c742c6766477f4"
     ),
     stream_plan_fingerprint=(
-        "a9b89345a94266236fa746626621f53c5"
-        "bc60ea17a9fcd4c885f908e48741b13"
+        "c766df9bba8b8c18dfe6dc0b8d0d846a"
+        "017bf694ce912c7216e1309ec30811a2"
     ),
     scheduler_run_plan_fingerprint=(
-        "d25e04c37eb5ad1c65f1ea5e2b55209"
-        "fa5a185508c5d4f1b77318eb284de9f6a"
+        "8a941499de885c6154c593451197d50c"
+        "479bd668b8fe2dc7b2d24edcaba08340"
     ),
     scheduler_get_next_fingerprint=(
-        "594803324d56ca75a03603af3306a393e"
-        "85d02d119f855d1bcbfd31ede26b1ab"
+        "7d7e3de75aa3d22ecac0855905590c97"
+        "f4d852284b9bbf90bd4d588bc4a0211b"
     ),
 )
 

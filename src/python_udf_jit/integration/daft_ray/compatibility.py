@@ -52,6 +52,31 @@ def _remove_docstrings(node: ast.AST) -> None:
             del candidate.body[0]
 
 
+def _canonical_value(value: Any) -> str:
+    if isinstance(value, ast.AST):
+        return _canonical_node(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(_canonical_value(item) for item in value) + "]"
+    return f"{type(value).__name__}:{value!r}"
+
+
+def _canonical_node(node: ast.AST) -> str:
+    """Render ``node`` by type and non-empty fields.
+
+    ``ast.dump`` prints ``None`` fields and empty lists on Python 3.12 and
+    earlier and omits them from 3.13 on, so the same source hashes differently
+    per interpreter version. This rendering skips them everywhere, which makes
+    a fingerprint of a Daft function mean the same on Python 3.11 and 3.14.
+    """
+
+    fields = [
+        f"{name}={_canonical_value(value)}"
+        for name, value in ast.iter_fields(node)
+        if value is not None and not (isinstance(value, list) and not value)
+    ]
+    return f"{type(node).__name__}({', '.join(fields)})"
+
+
 def callable_fingerprint(callable_object: Any) -> str:
     source = textwrap.dedent(inspect.getsource(callable_object))
     module = ast.parse(source)
@@ -64,7 +89,7 @@ def callable_fingerprint(callable_object: Any) -> str:
         raise ValueError("callable source does not contain a function")
     function = functions[0]
     _remove_docstrings(function)
-    normalized = ast.dump(function, include_attributes=False)
+    normalized = _canonical_node(function)
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
@@ -113,10 +138,24 @@ DAFT_V0_7_2_TARGET = CompatibilityTarget(
         ("self", "POSITIONAL_OR_KEYWORD"),
         ("columns", "POSITIONAL_OR_KEYWORD"),
     ),
-    func_call_fingerprint="a00f40a76de03be22da825d350a944f924db94f9e9e76282c67e64ba5e3c2f10",
-    where_fingerprint="c5a026d3a4107af36cbdf27114996bf1ec47f0f320eaecee8905994f53e74255",
-    select_fingerprint="c536214f29d8f081655de1e287108fba75d4139fd13528484e5e77f925db269e",
-    with_columns_fingerprint="ef8fda2e61c1a25f9f3d016bae088494556687e4b9af6c22b51755262a75ae6b",
+    # Fingerprints of the Daft 0.7.2 sources with the canonical AST rendering; identical on
+    # Python 3.14.3 and 3.11.18 (computed in both interpreters against the same wheels).
+    func_call_fingerprint=(
+        "f280760d440f1c5139ca7201b4bb505ec"
+        "61aa831684f71279539f9c0c1b4f71e"
+    ),
+    where_fingerprint=(
+        "d7389c60c7d4511dd0c339708fd21454"
+        "e67a0eb73642cd9ab19334397482cdcc"
+    ),
+    select_fingerprint=(
+        "7f240765bfab224b994b3c53aac8a0bb"
+        "7215e449c5dc627ae427dc6b58f9dea2"
+    ),
+    with_columns_fingerprint=(
+        "c98e1adb1c7fb510b7ea39aae2141b3c"
+        "aab93e5efaee27019c686adb2e673373"
+    ),
     func_private_fields=("_cls", "_method"),
     func_option_fields=(
         "batch_size",
