@@ -16,8 +16,8 @@
 | 状态 (Status) | Implemented；未经 python-udf-jit 维护者审查 |
 | 作者 (Authors) | Python UDF JIT 项目组 |
 | 创建日期 (Created) | 2026-12-16 |
-| 相关 Issue | Multica DON-103 |
-| 相关设计 | `docs/design/2026-12-15-legacy-batch-udf-native-expression.md` |
+| 相关 Issue | Multica DON-103、DON-104 |
+| 相关设计 | `docs/design/2026-12-15-legacy-batch-udf-native-expression.md`、`docs/design/2026-12-20-parallel-lance-sink-and-native-union-find.md` |
 
 ## 修订记录
 
@@ -25,6 +25,7 @@
 | --- | --- | --- | --- |
 | V0.1 | 2026-12-16 | Python UDF JIT 项目组 | 首次提出：由环境变量控制的并查集运行时替换，接入现有启动引导。 |
 | V0.2 | 2026-12-16 | Python UDF JIT 项目组 | 开关改为遵循 `UDFJIT_MODE`，仅在 `auto` 模式生效；补充全部原生表达式替换同时启用时的端到端结果。 |
+| V0.3 | 2026-12-20 | Python UDF JIT 项目组 | 管线使用本地子进程传播（验收配置，`VOLC_DEDUP_NATIVE_PROPAGATION=1`）时也生效：另外替换 `runner.native_propagation.propagate_in_native_subprocess`；排序分组改为逐段排序；补充验收规模（1000 万行）的结果。 |
 
 ## Keywords 关键词
 
@@ -74,6 +75,7 @@ Data-Juicer 1.5.2 的去重算子 `DocumentMinhashDeduplicator`（`data_juicer/o
 | --- | --- | --- |
 | 并查集实现 | `src/python_udf_jit/integration/daft_ray/minhash_union_find.py` | 提供 `propagate_min_labels_union_find`，输入输出与被替换的函数相同 |
 | 接入启动引导 | `src/python_udf_jit/bootstrap.py` | `UDFJIT_MINHASH_UNION_FIND=1` 时，为 `runner.minhash_lsh` 登记导入后钩子 |
+| 本地传播入口的替换 | 同上两个文件 | 同一开关下，另外为 `runner.native_propagation` 登记导入后钩子，替换 `propagate_in_native_subprocess`（见第 3.1 节） |
 
 启动引导文件 `docker/scalar-piercing/python-udf-jit-bootstrap.pth` 只有一行，调用 `bootstrap_from_environment()`。
 镜像里安装的 `python-udf-jit-bootstrap.pth` 与它内容相同。本设计不新增启动文件，只扩展这个函数：
@@ -83,7 +85,19 @@ Data-Juicer 1.5.2 的去重算子 `DocumentMinhashDeduplicator`（`data_juicer/o
 `propagate_min_labels` 指向新函数。`minhash_lsh_dedup` 在调用时按名字查找这个函数，因此会调用到新实现。
 管线仓库的文件没有任何改动。
 
-# 4 接口与命名
+## 3.1 本地子进程传播的入口
+
+验收配置设置了 `VOLC_DEDUP_NATIVE_PROPAGATION=1`。这时 `minhash_lsh_dedup` 不调用 `propagate_min_labels`，
+而是调用 `runner/native_propagation.py` 中的 `propagate_in_native_subprocess(buckets, labels, id_col, *, num_docs)`：
+把两张表写成文件，在一个关闭了捕获层的子进程里用同一个标签传播算法计算，再把结果读回来。
+2026-12-20 起，同一个开关另外为 `runner.native_propagation` 登记导入后钩子，把这个函数换成
+`propagate_in_native_union_find`。它的参数和返回值与原函数相同，直接在管线进程里调用
+`propagate_min_labels_union_find`，不写文件，也不启动子进程。
+
+同一版本还把排序分组改为逐段排序：原来对桶表的全部行按（段号，桶编号）做一次字典序排序，
+现在对每一段分别排序。两种排序下每个桶包含的文档相同，结果不变；行数很多时逐段排序更快。
+
+## 3.2 接口与命名
 
 | 对象 | 名称 | 说明 |
 | --- | --- | --- |
@@ -93,6 +107,11 @@ Data-Juicer 1.5.2 的去重算子 `DocumentMinhashDeduplicator`（`data_juicer/o
 | 替换函数 | `propagate_min_labels_union_find` | 位于 `python_udf_jit.integration.daft_ray.minhash_union_find` |
 | 安装函数 | `install_union_find_propagation(module)` | 目标模块没有这个函数时不做改动，返回 `False` |
 | 引导入口 | `install_minhash_union_find_hook()` | 位于 `python_udf_jit.bootstrap` |
+| 本地传播的目标模块 | `runner.native_propagation` | 管线仓库中本地子进程传播的实现 |
+| 本地传播的目标函数 | `propagate_in_native_subprocess` | 被替换的本地传播入口 |
+| 本地传播的替换函数 | `propagate_in_native_union_find` | 位于同一个模块 |
+| 本地传播的安装函数 | `install_union_find_native_propagation(module)` | 目标模块没有这个函数时不做改动，返回 `False` |
+| 本地传播的引导入口 | `install_minhash_union_find_native_hook()` | 位于 `python_udf_jit.bootstrap`，与原有钩子共用开关 |
 | 统计字段 | `union_find_` 开头 | 文档数、桶记录数、合并的桶数、各阶段耗时，写入去重步骤的统计 |
 
 # 5 语义与约定
@@ -113,32 +132,40 @@ Data-Juicer 1.5.2 的去重算子 `DocumentMinhashDeduplicator`（`data_juicer/o
 
 - 开关遵循 `UDFJIT_MODE`，只在 `auto` 模式生效；`off` 和 `observe` 模式下设置同样不起作用，这与其他执行层面的改动一致。
   不设置开关时不登记任何钩子，也不会导入 Daft 或 NumPy。
-- 管线自己的本地归组开关优先。设置了 `VOLC_DEDUP_NATIVE_PROPAGATION=1` 时，管线调用的是另一个函数，
-  不会执行被替换的 `propagate_min_labels`。
+- 管线的两种传播配置都被覆盖：不设置 `VOLC_DEDUP_NATIVE_PROPAGATION` 时，管线调用被替换的 `propagate_min_labels`；
+  设置为 `1` 时，管线调用被替换的 `propagate_in_native_subprocess`。两种情况下并查集都在管线进程里执行。
 - 桶表缺少约定的列时，替换函数报错并指出缺少的列名，不回退到默认实现。
 
 ## 5.4 结果文件中的标记
 
 管线代码在调用 `propagate_min_labels` 之后，会把统计里的 `propagation_backend` 固定写成 `current_runner`。
-因此结果文件中这个字段不能用来判断是否使用了并查集，应以 `union_find_` 开头的字段为准。
-修正这个字段需要修改管线代码，不在本设计范围内。
+因此不启用本地传播时，结果文件中这个字段不能用来判断是否使用了并查集，应以 `union_find_` 开头的字段为准。
+修正这个字段需要修改管线代码，不在本设计范围内。启用本地传播时，管线保留替换函数返回的统计，
+`propagation_backend` 的值是 `union_find`，`propagation_rounds` 是 1。
 
 # 6 验证
 
 ## 6.1 单元测试
 
-`tests/unit/integration/daft_ray/test_minhash_union_find.py` 共 11 个测试，在 204 的容器里（Daft 0.7.2）全部通过：
+`tests/unit/integration/daft_ray/test_minhash_union_find.py` 共 13 个测试，在 204 的容器里（Daft 0.7.2）全部通过：
 
 - 归组：经过多个桶相连的文档得到同一个代表；只有一篇文档的桶不合并；文档编号不连续、行序打乱时代表仍是编号最小者；
-  与参考的标签传播在随机桶表上逐篇一致；桶表缺少列时报错。
-- 安装：只替换目标函数，模块的其他内容不变；模块没有目标函数时不做改动。
+  与参考的标签传播在随机桶表上逐篇一致；桶表缺少列时报错；本地传播入口返回的标签与参考实现一致；
+  逐段排序与字典序排序分出的桶相同。
+- 安装：只替换目标函数，模块的其他内容不变；模块没有目标函数时不做改动；本地传播入口同样如此。
 - 启动引导：不设置开关时不登记钩子；设置开关时在 `off` 和 `observe` 模式下不登记，在 `auto` 模式下登记，
-  并且不导入 Daft、NumPy 或 Ray；
-  管线模块被导入后，函数恰好被替换一次。
+  并且不导入 Daft、NumPy 或 Ray；管线模块被导入后，函数恰好被替换一次；本地传播入口在同一个开关下登记自己的钩子。
 
-同一目录下原有的测试全部通过（196 个）；`test_language_helper` 的收集错误在基线中已经存在。
+同一目录下原有的测试全部通过；`test_language_helper` 的收集错误在基线中已经存在。
 
-## 6.2 端到端
+## 6.2 验收规模（1000 万行，本地传播配置）
+
+2026-12-20 在 204 上按验收配置运行（`cross_arch` 档，168 核，168 个分区，带调优参数），设置
+`UDFJIT_MINHASH_UNION_FIND=1`。并查集的统计为：文档 9991375 篇，桶记录 79931000 行，需要合并的桶 3452175 个。
+传播一步的耗时从管线本地子进程的 108.9 到 116.9 秒降到 51.5 秒。完整结果和交替对比见
+`docs/design/2026-12-20-parallel-lance-sink-and-native-union-find.md` 第 6.3 节。
+
+## 6.3 10 万行、42 核适配版（不启用本地传播）
 
 统一入口、`cross_arch` 的 42 核适配版、10 万行数据。
 
@@ -168,16 +195,17 @@ mapper 阶段从 7 个减到 2 个，剩下的是去邮箱和 Unicode 修复。�
 作为对照，管线自带的本地归组开关（`VOLC_DEDUP_NATIVE_PROPAGATION=1`）此前单独测过一次：归组 1.2 秒，总耗时 74.6 秒，
 输出与默认做法相同。
 
-验收基线的启动方式带有这项调优参数（`baselines/v1/cases/kunpeng950/BM-TXT-02.md` 第 5 节），所以验收基线本来就不在
-Ray 集群上做归组，本文的替换在验收配置下不被调用。按验收基线的调优参数（线程数按 42 核适配）在 204 上补测：
-不启用任何加速时总耗时 58.5 秒，其中归组 1.1 秒（1 次）；三项加速全部启用时总耗时 50.7 秒（3 次），归组仍是 1.1 秒，
-输出相同。在这种配置下，收益来自清洗和过滤一段的改进，与本文的替换无关。
+验收基线的启动方式带有这项调优参数（`baselines/v1/cases/kunpeng950/BM-TXT-02.md` 第 5 节）。按验收基线的调优参数
+（线程数按 42 核适配）在 204 上补测 10 万行数据：不启用任何加速时总耗时 58.5 秒，其中归组 1.1 秒（1 次）；
+当时的三项加速全部启用时总耗时 50.7 秒（3 次），归组仍是 1.1 秒，输出相同。那时的替换在本地传播配置下不被调用，
+收益来自清洗和过滤一段的改进。2026-12-20 之后，替换在本地传播配置下也生效（第 3.1 节），结果见第 6.2 节。
 
 # 7 局限
 
-1. 替换依赖管线模块 `runner/minhash_lsh` 的函数名和桶表的列名。管线改变这些约定时，替换会报错而不是静默失效。
-2. 归组时整张桶表要读进主进程的内存，大小随“文档数 × 段数”增长。
-3. 端到端测量只在 10 万行数据、42 核适配版上进行（优化前 2 次、优化后 3 次）；没有在更多数据量和正式档配置上测量。
+1. 替换依赖管线模块 `runner/minhash_lsh` 和 `runner.native_propagation` 的函数名，以及桶表的列名。
+   管线改变这些约定时，替换会报错而不是静默失效。
+2. 归组时整张桶表要读进管线进程的内存，大小随“文档数 × 段数”增长。1000 万篇文档、7993 万行时约 1.9 GB。
+3. 端到端测量只在 204 上进行：10 万行、42 核适配版，以及 1000 万行、168 核的验收配置；没有在其他机器上测量。
 4. 改动未经 python-udf-jit 维护者审查。
 
 # 8 依据
