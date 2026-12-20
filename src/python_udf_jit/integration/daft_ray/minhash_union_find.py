@@ -18,9 +18,15 @@ The replacement is opt-in. ``UDFJIT_MINHASH_UNION_FIND=1`` makes the environment
 bootstrap install a post-import hook on ``runner.minhash_lsh`` (see
 ``python_udf_jit.bootstrap``); no file of the pipeline repository is modified.
 Like every other execution change it follows ``UDFJIT_MODE``: it only takes
-effect in ``auto`` mode. When the pipeline runs its own local propagation
-(``VOLC_DEDUP_NATIVE_PROPAGATION=1``) it does not call ``propagate_min_labels``,
-so this replacement has no effect.
+effect in ``auto`` mode.
+
+The pipeline can also run the propagation in a local subprocess
+(``VOLC_DEDUP_NATIVE_PROPAGATION=1``, ``runner/native_propagation.py``): it then
+writes the bucket and label tables to files, starts a child process with
+``UDFJIT_MODE=off`` and runs the same label propagation there on the native runner.
+The bootstrap replaces ``propagate_in_native_subprocess`` as well, so the union-find
+runs directly in the pipeline's own process in that configuration too, and no child
+process is started. Either way the pipeline receives the same labels.
 """
 from __future__ import annotations
 
@@ -33,6 +39,8 @@ ENV_MINHASH_UNION_FIND = "UDFJIT_MINHASH_UNION_FIND"
 MODE_VARIABLE = "UDFJIT_MODE"
 TARGET_MODULE = "runner.minhash_lsh"
 TARGET_FUNCTION = "propagate_min_labels"
+NATIVE_MODULE = "runner.native_propagation"
+NATIVE_FUNCTION = "propagate_in_native_subprocess"
 
 # Column names of the bucket table and of the returned labels, as built by
 # ``runner.minhash_lsh.minhash_lsh_dedup``.
@@ -48,6 +56,26 @@ def minhash_union_find_requested() -> bool:
         os.environ.get(ENV_MINHASH_UNION_FIND, "0") == "1"
         and os.environ.get(MODE_VARIABLE, "off") == "auto"
     )
+
+
+def _bucket_order(bands: Any, bucket_hashes: Any) -> Any:
+    """Row indices ordered by (band, bucket hash), one sort per band.
+
+    Equals ``np.lexsort((bucket_hashes, bands))`` up to the order inside a bucket,
+    which the union-find does not depend on. Sorting the 8 bands of a 80-million-row
+    table one by one took about a third of the time of the lexicographic sort.
+    """
+
+    import numpy as np
+
+    order = np.empty(bands.shape[0], dtype=np.int64)
+    position = 0
+    for band in np.unique(bands):
+        rows = np.flatnonzero(bands == band)
+        within = rows[np.argsort(bucket_hashes[rows], kind="stable")]
+        order[position:position + within.shape[0]] = within
+        position += within.shape[0]
+    return order
 
 
 def propagate_min_labels_union_find(
@@ -83,7 +111,7 @@ def propagate_min_labels_union_find(
     bucket_hashes = table.column(BUCKET_HASH_COLUMN).to_numpy()
     loaded = time.perf_counter()
 
-    order = np.lexsort((bucket_hashes, bands))  # rows of one bucket become adjacent
+    order = _bucket_order(bands, bucket_hashes)  # rows of one bucket become adjacent
     sorted_documents = documents[order]
     new_bucket = np.ones(order.shape[0], dtype=bool)
     if order.shape[0] > 1:
@@ -140,6 +168,34 @@ def propagate_min_labels_union_find(
         "union_find_output_s": round(finished - merged, 4),
         "union_find_total_s": round(finished - started, 4),
     }
+
+
+def propagate_in_native_union_find(
+    buckets: Any,
+    labels: Any,
+    id_col: str,
+    *,
+    num_docs: int,
+) -> tuple[Any, dict[str, Any]]:
+    """``(labels, stats)`` with the contract of ``propagate_in_native_subprocess``.
+
+    The pipeline calls that function with materialised bucket and label tables when
+    ``VOLC_DEDUP_NATIVE_PROPAGATION=1``. The union-find needs neither the files nor
+    the child process and returns the same labels from the pipeline's own process.
+    """
+
+    started = time.perf_counter()
+    result, stats = propagate_min_labels_union_find(buckets, labels, id_col, num_docs=num_docs)
+    return result, {**stats, "union_find_call_s": round(time.perf_counter() - started, 4)}
+
+
+def install_union_find_native_propagation(module: ModuleType) -> bool:
+    """Replace ``propagate_in_native_subprocess`` on ``module``; ``False`` when absent."""
+
+    if not callable(getattr(module, NATIVE_FUNCTION, None)):
+        return False
+    setattr(module, NATIVE_FUNCTION, propagate_in_native_union_find)
+    return True
 
 
 def install_union_find_propagation(module: ModuleType) -> bool:

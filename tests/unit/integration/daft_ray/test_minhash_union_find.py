@@ -25,13 +25,19 @@ from python_udf_jit.bootstrap import (
     _POST_IMPORT_HOOKS,
     bootstrap_from_environment,
     install_minhash_union_find_hook,
+    install_minhash_union_find_native_hook,
 )
 from python_udf_jit.integration.daft_ray.minhash_union_find import (
     ENV_MINHASH_UNION_FIND,
+    NATIVE_FUNCTION,
+    NATIVE_MODULE,
     TARGET_FUNCTION,
     TARGET_MODULE,
+    _bucket_order,
+    install_union_find_native_propagation,
     install_union_find_propagation,
     minhash_union_find_requested,
+    propagate_in_native_union_find,
     propagate_min_labels_union_find,
 )
 
@@ -136,6 +142,34 @@ class UnionFindPropagationTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "band_hash"):
             propagate_min_labels_union_find(buckets, labels, "doc_id", num_docs=2)
 
+    def test_bucket_order_groups_the_same_rows_as_the_lexicographic_sort(self):
+        import numpy as np
+
+        rng = np.random.default_rng(20260312)
+        bands = rng.integers(0, 8, size=50_000)
+        hashes = rng.integers(0, 500, size=50_000, dtype=np.int64)
+
+        order = _bucket_order(bands, hashes)
+
+        keys = list(zip(bands[order].tolist(), hashes[order].tolist()))
+        self.assertEqual(sorted(keys), keys)
+        self.assertEqual(sorted(map(tuple, np.stack([bands[order], hashes[order]], axis=1).tolist())), keys)
+        self.assertEqual(sorted(order.tolist()), list(range(50_000)))
+
+    def test_native_subprocess_entry_returns_the_same_labels_in_process(self):
+        rows = [(5, 0, 100), (9, 0, 100), (9, 1, 200), (3, 1, 200), (50, 0, 300)]
+        buckets = daft.from_pydict(
+            {"doc_id": [r[0] for r in rows], "band_idx": [r[1] for r in rows], "band_hash": [r[2] for r in rows]}
+        )
+        labels = daft.from_pydict({"doc_id": [3, 5, 9, 50], "component_rep": [3, 5, 9, 50]})
+
+        result, stats = propagate_in_native_union_find(buckets, labels, "doc_id", num_docs=4)
+
+        table = result.to_pydict()
+        self.assertEqual(reference_representatives(rows), dict(zip(table["doc_id"], table["component_rep"])))
+        self.assertEqual("union_find", stats["propagation_backend"])
+        self.assertGreaterEqual(stats["union_find_call_s"], stats["union_find_total_s"])
+
 
 class InstallUnionFindTest(unittest.TestCase):
     def test_install_replaces_only_the_target_function(self):
@@ -153,12 +187,34 @@ class InstallUnionFindTest(unittest.TestCase):
         self.assertFalse(install_union_find_propagation(module))
         self.assertEqual(["other"], list(vars(module)))
 
+    def test_install_replaces_the_native_subprocess_entry_as_well(self):
+        original = lambda *args, **kwargs: "original"  # noqa: E731
+        module = SimpleNamespace(**{NATIVE_FUNCTION: original}, other="kept")
+
+        self.assertTrue(install_union_find_native_propagation(module))
+
+        self.assertIs(propagate_in_native_union_find, getattr(module, NATIVE_FUNCTION))
+        self.assertEqual("kept", module.other)
+        self.assertFalse(install_union_find_native_propagation(SimpleNamespace(other="kept")))
+
 
 class BootstrapUnionFindHookTest(unittest.TestCase):
     def tearDown(self):
-        hook = _POST_IMPORT_HOOKS.get(TARGET_MODULE)
-        if hook is not None:
-            hook.uninstall()
+        for module_name in (TARGET_MODULE, NATIVE_MODULE):
+            hook = _POST_IMPORT_HOOKS.get(module_name)
+            if hook is not None:
+                hook.uninstall()
+
+    def test_native_entry_gets_its_own_hook_under_the_same_switch(self):
+        self.assertIsNone(install_minhash_union_find_native_hook())
+        with mock.patch.dict(
+            "os.environ", {ENV_MINHASH_UNION_FIND: "1", "UDFJIT_MODE": "auto"}, clear=False
+        ):
+            hook = install_minhash_union_find_native_hook()
+
+        self.assertEqual(NATIVE_MODULE, hook.module_name)
+        self.assertIn(NATIVE_MODULE, _POST_IMPORT_HOOKS)
+        self.assertNotIn("runner.native_propagation", sys.modules)
 
     def test_nothing_is_installed_without_the_flag(self):
         with mock.patch.dict("os.environ", {"UDFJIT_MODE": "off"}, clear=False):

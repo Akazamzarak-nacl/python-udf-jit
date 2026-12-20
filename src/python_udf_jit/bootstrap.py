@@ -111,6 +111,14 @@ def _install_minhash_union_find(module: ModuleType) -> None:
     install_union_find_propagation(module)
 
 
+def _install_minhash_union_find_native(module: ModuleType) -> None:
+    from python_udf_jit.integration.daft_ray.minhash_union_find import (
+        install_union_find_native_propagation,
+    )
+
+    install_union_find_native_propagation(module)
+
+
 def install_minhash_union_find_hook() -> PostImportHook | None:
     """Hook ``runner.minhash_lsh`` when ``UDFJIT_MINHASH_UNION_FIND=1``, else ``None``."""
 
@@ -122,6 +130,19 @@ def install_minhash_union_find_hook() -> PostImportHook | None:
     if not minhash_union_find_requested():
         return None
     return install_post_import_hook(TARGET_MODULE, _install_minhash_union_find)
+
+
+def install_minhash_union_find_native_hook() -> PostImportHook | None:
+    """Hook ``runner.native_propagation`` under the same switch, else ``None``."""
+
+    from python_udf_jit.integration.daft_ray.minhash_union_find import (
+        NATIVE_MODULE,
+        minhash_union_find_requested,
+    )
+
+    if not minhash_union_find_requested():
+        return None
+    return install_post_import_hook(NATIVE_MODULE, _install_minhash_union_find_native)
 
 
 def _install_filter_actor_pool(module: ModuleType) -> None:
@@ -145,19 +166,44 @@ def install_filter_actor_pool_hook() -> PostImportHook | None:
     return install_post_import_hook(TARGET_MODULE, _install_filter_actor_pool)
 
 
+def _install_parallel_lance_sink(module: ModuleType) -> None:
+    from python_udf_jit.integration.daft_ray.lance_parallel_sink import (
+        install_parallel_lance_sink,
+    )
+
+    install_parallel_lance_sink(module)
+
+
+def install_parallel_lance_sink_hook() -> PostImportHook | None:
+    """Hook ``lance.fragment`` when ``UDFJIT_LANCE_SINK_WORKERS`` is 2 or more, else ``None``."""
+
+    from python_udf_jit.integration.daft_ray.lance_parallel_sink import (
+        TARGET_MODULE,
+        lance_sink_workers,
+    )
+
+    if not lance_sink_workers():
+        return None
+    return install_post_import_hook(TARGET_MODULE, _install_parallel_lance_sink)
+
+
 def bootstrap_from_environment() -> PostImportHook | None:
     """Lightweight `.pth` entry: never import Daft/Ray in off mode or eagerly.
 
-    Returns the Daft hook, which is ``None`` in ``off`` mode. Two more hooks follow
+    Returns the Daft hook, which is ``None`` in ``off`` mode. The other hooks follow
     ``UDFJIT_MODE`` as well and only install in ``auto`` mode:
-    ``UDFJIT_MINHASH_UNION_FIND=1`` hooks the MinHash grouping and
-    ``UDFJIT_FILTER_ACTOR_POOL=1`` hooks the pipeline's filter factory. The entry
-    only registers post-import hooks and imports neither Daft nor NumPy.
+    ``UDFJIT_MINHASH_UNION_FIND=1`` hooks the MinHash grouping on both of its paths
+    (``runner.minhash_lsh`` and the pipeline's ``runner.native_propagation``),
+    ``UDFJIT_FILTER_ACTOR_POOL=1`` hooks the pipeline's filter factory, and
+    ``UDFJIT_LANCE_SINK_WORKERS=N`` (2 or more) hooks the Lance fragment writer. The
+    entry only registers post-import hooks and imports neither Daft nor Lance.
     """
 
     daft_hook = None
     if os.environ.get("UDFJIT_MODE", "off") != "off":
         daft_hook = install_post_import_hook("daft", _install_daft_hooks)
     install_minhash_union_find_hook()
+    install_minhash_union_find_native_hook()
     install_filter_actor_pool_hook()
+    install_parallel_lance_sink_hook()
     return daft_hook
