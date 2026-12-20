@@ -4,18 +4,19 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 目的 | 说明如何让四项加速在统一入口（`scripts/pipelines/run_primary_pipeline.py`）下生效：批式 UDF 的原生表达式替换、MinHash 去重的并查集归组、过滤器的进程池，以及 Lance 的并行写出 |
+| 目的 | 说明如何让五项加速在统一入口（`scripts/pipelines/run_primary_pipeline.py`）下生效：批式 UDF 的原生表达式替换、MinHash 去重的并查集归组、过滤器的进程池、进程池任务的最少在途分配，以及 Lance 的并行写出（并行写出会改变输出文件的数量，暂不推荐，见第 9 节） |
 | 适用代码 | 分支 `feat/batch-udf-native-expression-and-minhash-union-find`，基于 `master` 的 `7055182a29c` |
-| 适用环境 | Python 3.14.3、Daft 0.7.2、Ray 2.55.0、PyArrow 22.0.0、pylance 7.0.0；管线仓库 volc_operator_sim（`8bd1ac5fe410`） |
-| 验证环境 | 204 服务器，按验收配置运行（`cross_arch` 档，168 核，168 个分区，内存数值按 204 的条件调小），FineWeb-Edu 前 10 万行和前 1000 万行 |
+| 适用环境 | Python 3.14.3、Daft 0.7.2、Ray 2.55.0、PyArrow 22.0.0、pylance 7.0.0；也在与验收规格一致的软件版本（Python 3.11.18、Daft 0.7.2、Ray 2.48.0、PyArrow 22.0.0、pylance 8.0.1）上验证过，见 `docs/design/2026-12-21-acceptance-aligned-environment.md`；管线仓库 volc_operator_sim（`8bd1ac5fe410`） |
+| 验证环境 | 204 服务器，按验收配置运行（`cross_arch` 档，168 核，168 个分区，内存数值按 204 的条件调小），FineWeb-Edu 前 10 万行和前 1000 万行；2026-12-21 起的 1000 万行数据在与验收规格一致的软件版本下测得 |
 | 状态 | 实验性；未经 python-udf-jit 维护者审查 |
 
-## 2. 四项加速分别做什么
+## 2. 五项加速分别做什么
 
 - **原生表达式替换**：把与 Python UDF 语义相同的步骤换成 Daft 自带的运算。统一入口下 mapper 以批式 UDF 运行，本分支让替换在这种形态下也生效，并在原生计划执行成功后清除登记，避免 MinHash 去重后面的操作把清洗链重跑一遍。
 - **MinHash 并查集归组**：去重的“归组”一步默认由标签传播完成：不在 Ray 集群上逐轮执行，就在管线自己的本地子进程里执行。两种情况下这一步都要几轮连接和分组，本分支在运行时把它换成并查集，分组结果不变，管线仓库的文件不需要修改。
 - **过滤器进程池**：管线把语言识别和困惑度两个过滤器设置为“每个分区起一个新进程执行”，每个新进程都要重新加载模型（fastText 和 KenLM）。本分支让过滤器在常驻的进程池里执行，模型只加载一次，每一行仍然交给原来的过滤函数。
-- **Lance 并行写出**：Daft 写出 Lance 时由一个进程逐个分区串行写出，验收配置下每个进程只能用一个线程。本分支把每个分区的写出分给几个单线程进程并行完成，最后仍由 Daft 一次性提交，行和顺序不变。
+- **进程池任务的最少在途分配**：Daft 0.7.2 把进程池的每个任务随机交给池里的一个进程，不看它手头已有多少任务，一部分进程排队时另一部分空闲。本分支让每个任务交给在途任务最少的进程。执行任务的进程可能不同，任务本身和结果不变。
+- **Lance 并行写出**：Daft 写出 Lance 时由一个进程逐个分区串行写出，验收配置下每个进程只能用一个线程。本分支把每个分区的写出分给几个单线程进程并行完成，最后仍由 Daft 一次性提交，行和顺序不变。并行写出让每个分区变成多个文件（1000 万行、8 个写出进程时是 1352 个文件，不启用时是 169 个），所以暂不推荐，见第 9 节。
 
 ## 3. 开关一览
 
@@ -23,7 +24,7 @@
 
 | 环境变量 | 取值 | 作用 | 不设置时 |
 | --- | --- | --- | --- |
-| `UDFJIT_MODE` | `auto` | 总开关。四项加速都只在 `auto` 模式下生效 | `off`，全部不生效 |
+| `UDFJIT_MODE` | `auto` | 总开关。五项加速都只在 `auto` 模式下生效 | `off`，全部不生效 |
 | `UDFJIT_MANIFEST_PATH` | 清单文件的路径 | `auto` 模式需要的兼容性清单，路径必须是容器内能访问的路径 | 未设置时钩子不安装 |
 | `UDFJIT_COLUMNAR` | `1` 或 `native-expr` | 启用原生表达式替换 | `0`，不替换 |
 | `UDFJIT_FINEWEB_LINKS_LOWERING` | `1` | 允许替换“去链接” | `0`，该步骤保留 Python |
@@ -36,9 +37,10 @@
 | `UDFJIT_FILTER_ACTOR_POOL` | `1` | 逐行执行的 Python 过滤器改为在常驻进程池里执行，模型只加载一次 | `0`，过滤器保持逐行执行 |
 | `UDFJIT_FILTER_ACTOR_POOL_SIZE` | 正整数 | 每个过滤器进程池的进程数 | `5` |
 | `UDFJIT_FILTER_ACTOR_POOL_CPUS` | 正小数 | 每个过滤器进程在调度时占用的处理器数，只影响调度，不限制实际用量 | 不设置时每个进程按 1 个处理器调度 |
-| `UDFJIT_LANCE_SINK_WORKERS` | 2 或更大的整数 | 写出 Lance 的进程数。每个分区最多切成这么多片并行写出 | 不设置时由一个进程串行写出 |
+| `UDFJIT_ACTOR_POOL_DISPATCH` | `least-loaded` | Daft 进程池的每个任务交给在途任务最少的进程 | 不设置时使用 Daft 原来的随机分配 |
+| `UDFJIT_LANCE_SINK_WORKERS` | 2 或更大的整数 | 写出 Lance 的进程数。每个分区最多切成这么多片并行写出，每片是一个文件。暂不推荐，见第 9 节 | 不设置时由一个进程串行写出，每个分区一个文件 |
 | `UDFJIT_LANCE_SINK_MIN_ROWS` | 正整数 | 并行写出时每片的最少行数 | `4096` |
-| `UDFJIT_COLUMNAR_DIAGNOSTIC_DIR` | 一个可写的目录 | 把替换计划和并行写出的计数写到这个目录，用于确认生效 | 不记录 |
+| `UDFJIT_COLUMNAR_DIAGNOSTIC_DIR` | 一个可写的目录 | 把替换计划、并行写出和任务分配的计数写到这个目录，用于确认生效 | 不记录 |
 | `UDFJIT_DIAGNOSTICS` | `off` | 关闭深度诊断。测量性能时保持关闭 | `off` |
 | `PYTHONJITUDFDIAGNOSTICS` | `0` | 同上，工作进程一侧的开关 | 不设置 |
 
@@ -90,15 +92,22 @@ export UDFJIT_FINEWEB_LINKS_LOWERING=1
 export UDFJIT_FINEWEB_COPYRIGHT_LOWERING=1
 export UDFJIT_JOIN_TRANSLATE_LOWERING=1
 export UDFJIT_FINEWEB_LANGUAGE_ID_LOWERING=1
+export UDFJIT_ALPHANUMERIC_RATIO_LOWERING=1
+export UDFJIT_EMAIL_LOWERING=1
 export UDFJIT_MINHASH_UNION_FIND=1
 export UDFJIT_FILTER_ACTOR_POOL=1
-export UDFJIT_LANCE_SINK_WORKERS=8
-export UDFJIT_LANCE_SINK_MIN_ROWS=1024
+export UDFJIT_FILTER_ACTOR_POOL_SIZE=168
+export UDFJIT_FILTER_ACTOR_POOL_CPUS=0.375
+export UDFJIT_ACTOR_POOL_DISPATCH=least-loaded
 export UDFJIT_DIAGNOSTICS=off
 export PYTHONJITUDFDIAGNOSTICS=0
 ```
 
 `UDFJIT_MANIFEST_PATH` 要填容器内的路径。上面对应的是把分支的检出目录挂载到容器 `/opt/udfjit` 的写法。
+
+过滤器进程池的两个取值对应 168 核的验收配置：两个过滤器进程池各 168 个进程，每个进程按 0.375 个处理器调度，合计占用 126 个处理器的配额，与 mapper 进程池相加不超过 168。核数不是 168 时，把 `UDFJIT_FILTER_ACTOR_POOL_SIZE` 改成与分区数相同，并把 `UDFJIT_FILTER_ACTOR_POOL_CPUS` 按“63 除以进程数”计算。
+
+上面的变量不包含 Lance 并行写出：并行写出会让每个分区变成多个文件，输出文件的个数与不启用时不同，暂时不要在正式运行里打开。确实需要时再加上 `UDFJIT_LANCE_SINK_WORKERS=8` 和 `UDFJIT_LANCE_SINK_MIN_ROWS=1024`，并在启动命令里加上对应的两个 `-e` 参数。
 
 ### 第 3 步：通过统一入口启动
 
@@ -120,8 +129,9 @@ docker run --rm --network none --cpuset-cpus 0-383 --cpuset-mems 0-3 \
   -e UDFJIT_MODE -e UDFJIT_COLUMNAR -e UDFJIT_MANIFEST_PATH \
   -e UDFJIT_FINEWEB_LINKS_LOWERING -e UDFJIT_FINEWEB_COPYRIGHT_LOWERING \
   -e UDFJIT_JOIN_TRANSLATE_LOWERING -e UDFJIT_FINEWEB_LANGUAGE_ID_LOWERING \
-  -e UDFJIT_MINHASH_UNION_FIND -e UDFJIT_FILTER_ACTOR_POOL -e UDFJIT_DIAGNOSTICS -e PYTHONJITUDFDIAGNOSTICS \
-  -e UDFJIT_LANCE_SINK_WORKERS -e UDFJIT_LANCE_SINK_MIN_ROWS \
+  -e UDFJIT_ALPHANUMERIC_RATIO_LOWERING -e UDFJIT_EMAIL_LOWERING \
+  -e UDFJIT_MINHASH_UNION_FIND -e UDFJIT_FILTER_ACTOR_POOL -e UDFJIT_FILTER_ACTOR_POOL_SIZE \
+  -e UDFJIT_FILTER_ACTOR_POOL_CPUS -e UDFJIT_ACTOR_POOL_DISPATCH -e UDFJIT_DIAGNOSTICS -e PYTHONJITUDFDIAGNOSTICS \
   -e UDFJIT_COLUMNAR_DIAGNOSTIC_DIR=/work/don102/ua/run/diag \
   python-udf-jit-volc:u13-stock-ft -lc \
   "python3.14 scripts/pipelines/run_primary_pipeline.py text --profile cross_arch --out-dir /work/don102/ua/run/out"
@@ -133,6 +143,7 @@ docker run --rm --network none --cpuset-cpus 0-383 --cpuset-mems 0-3 \
 - `UDFJIT_COLUMNAR_DIAGNOSTIC_DIR` 那一行可以省略；省略后不记录替换计划，其余行为相同。
 - 统一入口的启动脚本只清理以 `VOLC_` 开头的实验变量和少数 Ray 变量，`UDFJIT_` 开头的变量会原样传给管线进程。
 - 采用方式 A（镜像里已有本分支代码）时，去掉挂载 `/opt/udfjit` 的那一行，并把 `PYTHONPATH` 中的 `/opt/udfjit/src:` 去掉，`UDFJIT_MANIFEST_PATH` 改成镜像内清单文件的实际路径。
+- 要在与验收规格一致的软件版本下运行，把启动命令末尾的 `python3.14` 换成 Python 3.11.18 环境的解释器路径（204 上是 `/work/don102/envs/acc311/bin/python`），其余不变。这个环境自带同样的启动引导文件。环境的版本和建立方法见 `docs/design/2026-12-21-acceptance-aligned-environment.md`。
 
 ### 按验收基线的调优参数启动
 
@@ -198,7 +209,7 @@ print("进入进程池的过滤器个数:", counters.get("filter_actor_pool_udfs
 PY
 ```
 
-在这条管线上应输出 3（字母数字比例、语言识别、困惑度三个过滤器）。
+打开第 4 节的全部开关时，在这条管线上应输出 2（语言识别和困惑度两个过滤器）。字母数字占比过滤被原生表达式替换，不再进入进程池；关闭它的替换开关 `UDFJIT_ALPHANUMERIC_RATIO_LOWERING` 时输出 3。
 
 ### 5.5 确认 Lance 并行写出已生效
 
@@ -209,6 +220,24 @@ PY
 ```
 
 `parallel_calls` 是被拆成多片并行写出的微分区数，`slices` 是总共写出的片段数。没有这个文件，说明写出仍然是串行的。
+
+### 5.6 确认进程池任务分配已生效
+
+前提同 5.2。分配生效时，诊断目录里会有名为 `actor-dispatch-<进程号>.json` 的文件。为进程池分配任务的那个进程写出的文件里，`routed` 是经注册 actor 分配的任务数，`kept` 是仍然按 Daft 原来的方式分配的任务数，`pool_totals` 是按进程序号统计的、这个进程交给各进程的任务数。
+
+```bash
+python3 - <<'PY'
+import glob, json
+routed = kept = 0
+for path in glob.glob("<诊断目录>/actor-dispatch-*.json"):
+    body = json.load(open(path))
+    routed += body["routed"]
+    kept += body["kept"]
+print("经注册 actor 分配的任务:", routed, " 按 Daft 原来的方式分配的任务:", kept)
+PY
+```
+
+在这条管线上 `kept` 应为 0。把各进程的任务数按阶段分开看，过滤器进程池的 168 个进程应当各分到 1 个分区。
 
 ### 5.3 查看还剩几个 Python mapper 阶段
 
@@ -223,9 +252,10 @@ tr '\r' '\n' < <out>/pipeline.log | grep -m1 -o 'InMemoryScan->[^:]*DistributedA
 
 | 目标 | 做法 |
 | --- | --- |
-| 四项加速全部关闭 | 去掉所有 `UDFJIT_` 变量，或把 `UDFJIT_MODE` 设为 `off` |
+| 五项加速全部关闭 | 去掉所有 `UDFJIT_` 变量，或把 `UDFJIT_MODE` 设为 `off` |
 | 只关闭并查集归组 | 去掉 `UDFJIT_MINHASH_UNION_FIND`，或把它设为 `0` |
 | 只关闭过滤器进程池 | 去掉 `UDFJIT_FILTER_ACTOR_POOL`，或把它设为 `0` |
+| 只关闭进程池任务的最少在途分配 | 去掉 `UDFJIT_ACTOR_POOL_DISPATCH`，或把它设为 `off` |
 | 只关闭原生表达式替换 | 把 `UDFJIT_COLUMNAR` 设为 `0` |
 | 只关闭 Lance 并行写出 | 去掉 `UDFJIT_LANCE_SINK_WORKERS`，或把它设为 `0` 或 `1` |
 | 恢复某一个被替换的步骤 | 把对应的 `*_LOWERING` 变量设为 `0` |
@@ -242,13 +272,35 @@ PYTHONPATH=src python3.14 -m unittest tests.unit.integration.daft_ray.test_minha
 PYTHONPATH=src python3.14 -m unittest tests.unit.integration.daft_ray.test_filter_actor_pool -v
 PYTHONPATH=src python3.14 -m unittest tests.unit.integration.daft_ray.test_legacy_batch_native_expression -v
 PYTHONPATH=src python3.14 -m unittest tests.unit.integration.daft_ray.test_lance_parallel_sink -v
+PYTHONPATH=src python3.14 -m unittest tests.unit.integration.daft_ray.test_actor_pool_dispatch -v
 ```
 
-这四个文件是基于 `unittest` 的测试，不需要安装 pytest。后三个文件需要 Daft，最后一个还需要 pyarrow 和 pylance，第三个还安装捕获层钩子，需要在前面表格所列的锁定环境中运行。
+这五个文件是基于 `unittest` 的测试，不需要安装 pytest。后四个文件需要 Daft，Lance 并行写出的测试还需要 pyarrow 和 pylance，任务分配的最后一个测试还需要 Ray，批式 UDF 替换的测试还安装捕获层钩子，需要在前面表格所列的锁定环境中运行。把命令里的 `python3.14` 换成 Python 3.11.18 环境的解释器，可以在与验收规格一致的软件版本下运行这些测试。
 
 ## 8. 性能数据
 
-**按验收规模运行（1000 万行），2026-12-20 的交替对比。** 配置与验收文档相同：`cross_arch` 档，168 核，168 个分区，验收文档第 5 节的调优参数，验收使用的数据（前 1000 万行，用仓库的建表脚本在 204 上生成，文本摘要值与验收文档相同）。“优化前”关闭捕获层；“上一轮最优”是 8 项原生表达式替换加过滤器进程池（每池 168 个进程，每进程 0.375 个处理器）；“本轮最优”在上一轮最优的基础上加上并查集归组和 Lance 并行写出（`UDFJIT_MINHASH_UNION_FIND=1`、`UDFJIT_LANCE_SINK_WORKERS=8`、`UDFJIT_LANCE_SINK_MIN_ROWS=1024`）。
+**按验收规模运行（1000 万行），2026-12-21 的交替对比，软件版本与验收规格一致。** 环境是 Python 3.11.18、Daft 0.7.2、Ray 2.48.0、PyArrow 22.0.0、pylance 8.0.1，建立方法见 `docs/design/2026-12-21-acceptance-aligned-environment.md`。配置与验收文档相同：`cross_arch` 档，168 核，168 个分区，验收文档第 5 节的调优参数，前 1000 万行数据。“关闭捕获层”是 `UDFJIT_MODE=off`；“最终配置”是 8 项原生表达式替换、过滤器进程池（每池 168 个进程，每进程 0.375 个处理器）、`UDFJIT_MINHASH_UNION_FIND=1` 和 `UDFJIT_ACTOR_POOL_DISPATCH=least-loaded`，Lance 按原来的方式串行写出。
+
+两种配置交替运行了 4 对，每一对先运行关闭捕获层，后运行最终配置。第 1 对的两次运行之间夹着一次别的运行，其余 3 对前后相接。下表是各阶段的平均值，括号里是最小值到最大值。
+
+| 配置 | 运行次数 | 总耗时 | 清洗和过滤 | MinHash 签名 | LSH 分桶 | 连通分量传播 | 切分与写出 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 关闭捕获层 | 4 | 925.2 秒（905.9 到 936.4） | 414.2 秒（402.0 到 429.4） | 17.1 秒 | 7.0 秒 | 119.6 秒（116.7 到 122.9） | 363.4 秒（357.1 到 370.7） |
+| 最终配置 | 4 | 712.5 秒（697.2 到 719.6） | 267.6 秒（257.8 到 277.0） | 16.1 秒 | 6.7 秒 | 45.9 秒（45.6 到 46.2） | 372.3 秒（367.2 到 377.9） |
+| 最终配置相对关闭捕获层 | | 少 23.0% | 少 35.4% | 少 1.0 秒 | 少 0.3 秒 | 少 61.6% | 多 8.9 秒 |
+
+- 逐对比较，端到端分别少 20.6%（第 1 对，两次运行不相邻）、22.6%、25.5%、23.2%。
+- 验收文档记录的端到端耗时是 846.7 秒，最终配置的平均值比它少 134.2 秒（15.8%）。两者仍然不同的地方列在第 9 节。
+- 任务分配的作用：不带 `UDFJIT_ACTOR_POOL_DISPATCH`、其余相同的配置运行了 1 次，总耗时 762.3 秒，清洗和过滤 321.5 秒。带上之后，清洗和过滤平均 267.6 秒，少了约 54 秒。
+- 四次最终配置的运行里，过滤器进程池的任务全部经过注册 actor 分配，没有回退到原来的分配方式；168 个过滤器进程各分到 1 个分区的过滤任务，见 5.6。
+- 八次运行（关闭捕获层 4 次，最终配置 4 次）的输出都是 9,448,043 行，与验收文档的输出行数一致；行的集合相同，每个文件包含的行数与关闭捕获层时一一对应。输出文件逐个比较的结果见 `docs/design/2026-12-20-parallel-lance-sink-and-native-union-find.md` 第 10 节。
+- 清洗和过滤一段剩下的约 268 秒里，约 205 秒是清洗的 mapper 链本身：DON-104 的消融实验测得不带过滤器时这一段是 205.4 秒（2026-12-20，Python 3.14 环境）。mapper 进程池的进程数由验收配置决定，任务分配不改变它。
+
+**最终配置加上 Lance 并行写出（1 次）。** 在最终配置上再加 `UDFJIT_LANCE_SINK_WORKERS=8`、`UDFJIT_LANCE_SINK_MIN_ROWS=1024`：总耗时 442.2 秒，其中切分与写出 92.4 秒，输出是 1352 个文件。它比最终配置少约 270 秒，但输出文件的数量和每个文件包含的行数与原版不同，所以没有列入最终配置；是否采用由成员决定。
+
+**按验收规模运行（1000 万行），2026-12-20 的交替对比，Python 3.14 环境。** 这一节的“本轮最优”包含了 Lance 并行写出。并行写出会改变输出文件的数量，2026-12-21 起不再列入推荐配置，原因见第 9 节和 `docs/design/2026-12-20-parallel-lance-sink-and-native-union-find.md` 第 10 节。下表保留当时的测量结果，供对照。
+
+配置与验收文档相同：`cross_arch` 档，168 核，168 个分区，验收文档第 5 节的调优参数，验收使用的数据（前 1000 万行，用仓库的建表脚本在 204 上生成，文本摘要值与验收文档相同）。“优化前”关闭捕获层；“上一轮最优”是 8 项原生表达式替换加过滤器进程池（每池 168 个进程，每进程 0.375 个处理器）；“本轮最优”在上一轮最优的基础上加上并查集归组和 Lance 并行写出（`UDFJIT_MINHASH_UNION_FIND=1`、`UDFJIT_LANCE_SINK_WORKERS=8`、`UDFJIT_LANCE_SINK_MIN_ROWS=1024`）。
 
 “优化前”和“本轮最优”交替运行了 4 对；“上一轮最优”的数据来自当天早些时候的 7 次运行，没有参与交替对比。下表是各阶段的平均值。
 
@@ -360,6 +412,13 @@ PYTHONPATH=src python3.14 -m unittest tests.unit.integration.daft_ray.test_lance
 - 过滤器进程池应当与原生表达式替换一起使用。过滤器进程池的进程数和 mapper 进程池的进程数相加不能超过 CPU 数，否则作业会报 `UDF actors failed to start within 120 seconds`。打开全部原生表达式替换后，这条管线在 42 核上一共使用 30 个进程；如果关闭原生表达式替换，需要把 `UDFJIT_FILTER_ACTOR_POOL_SIZE` 设为 1 才能运行，但清洗和过滤会变成约 101 秒，比不开还慢。
 - 过滤器进程池只在“mapper 进程池位于过滤器之前”的管线上验证过。进程池的进程数要接近分区数才有收益：验收规模下每池 42 个进程比不用进程池更慢，每池 168 个进程才能缩短清洗和过滤的时间（见第 8 节）。
 - 204 开机时预留了 376 GiB 的大页内存，普通程序不能使用。在 204 上按验收规模运行时，需要临时调小 `vm.nr_hugepages` 才有足够的内存；运行结束后应调回原值 192512。2026-12-18 的那次运行结束后，只调回到 186481（相差 6031 个页，约 12 GiB），原因是当时空闲内存不足；启动配置没有改动，机器重启后会恢复为 192512。
-- Lance 并行写出让每个微分区变成多个较小的文件（1000 万行、8 个写出进程时是 1352 个文件，不启用时是 169 个），行、顺序和内容相同。容器的共享内存上限需要容纳同时在途的片。
-- 清洗和过滤一段在验收规模下仍然需要约 300 秒，其中后半段只有少数进程在工作。原因是 Daft 0.7.2 把每个分区随机交给进程池里的一个进程，负载不均；目前没有不修改管线的解决办法，见设计说明 `docs/design/2026-12-20-parallel-lance-sink-and-native-union-find.md` 第 5 节。
+- Lance 并行写出让每个微分区变成多个较小的文件（1000 万行、8 个写出进程时是 1352 个文件，不启用时是 169 个）。输出的行集合不变。因为它改变输出文件的数量，在成员决定之前不列为推荐配置，最终配置使用串行写出。另外，Lance 写出的数据文件本身每次都不同：同一张含字符串列的表连续写两次，得到的文件大小和内容都不相同，原版管线重复运行也是如此。能够逐次保持不变的是输出的结构：文件数量、每个文件包含的行、表结构和版本号。详见 `docs/design/2026-12-20-parallel-lance-sink-and-native-union-find.md` 第 10 节。容器的共享内存上限需要容纳同时在途的片。
+- 输出的行顺序每次运行都可能不同，关闭捕获层时也是如此，因为 Daft 按微分区到达的先后顺序写出。比较输出是否一致时，应当比较行的集合和每个文件包含的行，不要比较行的先后顺序。
+- 清洗和过滤一段：进程池任务的最少在途分配（`UDFJIT_ACTOR_POOL_DISPATCH=least-loaded`）解决了过滤器进程池里任务分配不均的问题，这一段从约 414 秒降到约 268 秒。剩下的时间里约 205 秒是清洗的 mapper 链，mapper 进程池的进程数由验收配置决定，在不修改管线的前提下没有进一步的办法。见 `docs/design/2026-12-21-least-loaded-actor-pool-dispatch.md`。
+- 软件版本：2026-12-21 起的 1000 万行数据在与验收规格一致的软件版本下测得。这个环境是 204 上单独建立的虚拟环境，有 3 个与文本管线无关的包因为基础镜像缺少系统库而无法导入，见 `docs/design/2026-12-21-acceptance-aligned-environment.md` 第 1.3 节。
 - 这里的耗时数据只对应 204 这一台机器。10 万行的数据对应 42 核适配版；1000 万行的数据对应 168 核的验收配置。数据量或配置不同时，需要重新测量。
+- 与验收文档仍然不同的地方（2026-12-21）：
+  - 内存数值：验收文档是 1344 GiB 内存、600 GiB 对象存储，204 整机只有 753 GiB，运行时用 340 GiB 和 250 GiB。
+  - 管线代码：远端 master 分支的 `8bd1ac5fe410`，验收文档记录的 `c2fbd71` 不在公开仓库里。
+  - 204 是共享机器，运行期间有其他任务。每次运行前的 1 分钟平均负载见 Multica DON-105 的最终回复。
+  - 软件版本已经与验收文档一致。环境由 pip 而不是 conda 建立，没有列入锁定文件的依赖包可能与验收环境不同。
