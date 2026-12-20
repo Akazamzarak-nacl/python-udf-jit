@@ -39,6 +39,7 @@ from typing import Any
 
 ENV_FILTER_ACTOR_POOL = "UDFJIT_FILTER_ACTOR_POOL"
 ENV_FILTER_ACTOR_POOL_SIZE = "UDFJIT_FILTER_ACTOR_POOL_SIZE"
+ENV_FILTER_ACTOR_POOL_CPUS = "UDFJIT_FILTER_ACTOR_POOL_CPUS"
 MODE_VARIABLE = "UDFJIT_MODE"
 TARGET_MODULE = "runner.pipeline_builder"
 TARGET_FUNCTION = "_make_filter_udf"
@@ -61,7 +62,28 @@ def filter_actor_pool_size() -> int:
     return DEFAULT_POOL_SIZE
 
 
-def make_batch_filter_udf(fn, *, pool_size: int = DEFAULT_POOL_SIZE) -> Any:
+def filter_actor_pool_cpus() -> float | None:
+    """CPU reservation per actor, or ``None`` for Daft's default (one CPU per actor).
+
+    The actors of the filter pools and of the mapper pools must fit into the
+    cluster's CPU budget. A pool of 168 actors that should share 63 CPUs uses
+    ``0.375``; the actors then stay 168-way parallel while occupying 63 CPUs.
+    """
+
+    raw = os.environ.get(ENV_FILTER_ACTOR_POOL_CPUS, "").strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def make_batch_filter_udf(
+    fn,
+    *,
+    pool_size: int = DEFAULT_POOL_SIZE,
+    pool_cpus: float | None = None,
+) -> Any:
     """Wrap a per-row predicate ``fn(text) -> bool`` as a batch UDF with an actor pool.
 
     Every element is passed to ``fn`` unchanged and in order, nulls included: the
@@ -71,11 +93,15 @@ def make_batch_filter_udf(fn, *, pool_size: int = DEFAULT_POOL_SIZE) -> Any:
 
     import daft
 
-    @daft.udf(
-        return_dtype=daft.DataType.bool(),
-        use_process=True,
-        concurrency=pool_size,
-    )
+    options: dict[str, Any] = {
+        "return_dtype": daft.DataType.bool(),
+        "use_process": True,
+        "concurrency": pool_size,
+    }
+    if pool_cpus is not None:
+        options["num_cpus"] = pool_cpus
+
+    @daft.udf(**options)
     def udf(series):
         values = series.to_pylist() if hasattr(series, "to_pylist") else list(series)
         if not values:
@@ -102,12 +128,8 @@ def natively_lowerable_filter(fn) -> bool:
     if os.environ.get("UDFJIT_COLUMNAR", "0") not in {"1", "native-expr"}:
         return False
     try:
-        from python_udf_jit.compiler.vector_predicate import (
-            VectorPredicateCaptureError,
-            capture_language_id_score_predicate,
-            capture_string_length_predicate,
-        )
         from python_udf_jit.integration.daft_ray.control import (
+            _capture_bool_predicate,
             _fineweb_experimental_plan_enabled,
         )
         from python_udf_jit.integration.daft_ray.typed_loop_worker import (
@@ -115,14 +137,9 @@ def natively_lowerable_filter(fn) -> bool:
         )
 
         resolved = resolve_typed_loop_callable(fn)
-        try:
-            plan = capture_string_length_predicate(
-                resolved.function, bound_arguments=resolved.bound_arguments
-            )
-        except VectorPredicateCaptureError:
-            plan = capture_language_id_score_predicate(
-                resolved.function, bound_arguments=resolved.bound_arguments
-            )
+        plan = _capture_bool_predicate(
+            resolved.function, resolved.bound_arguments
+        )
         return _fineweb_experimental_plan_enabled(plan)
     except Exception:
         return False
@@ -138,7 +155,11 @@ def install_filter_actor_pool(module: ModuleType) -> bool:
     def make_filter_udf(fn, use_process: bool = False):
         if natively_lowerable_filter(fn):
             return original(fn, use_process)
-        return make_batch_filter_udf(fn, pool_size=filter_actor_pool_size())
+        return make_batch_filter_udf(
+            fn,
+            pool_size=filter_actor_pool_size(),
+            pool_cpus=filter_actor_pool_cpus(),
+        )
 
     setattr(module, TARGET_FUNCTION, make_filter_udf)
     return True

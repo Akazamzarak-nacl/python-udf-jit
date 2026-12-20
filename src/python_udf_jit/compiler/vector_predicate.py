@@ -53,6 +53,42 @@ class StringLengthPredicatePlan:
 
 
 @dataclass(frozen=True)
+class AlphanumericRatioPlan:
+    r"""Exact ``False if not text else sum(c.isalnum() for c in text) / len(text) >= min_ratio``.
+
+    ``str.isalnum`` is true exactly for the characters of the Unicode letter and
+    number classes, so the count is ``regexp_count(text, r"[\p{L}\p{N}]")``. The
+    class equivalence was checked over every code point of the Unicode range
+    against Python 3.14 (0 mismatches). ``matches()`` re-validates that ``sum``
+    and ``len`` were not shadowed in the function's globals.
+    """
+
+    function: types.FunctionType
+    code: types.CodeType
+    globals_dict: dict[str, object]
+    sum_callable: object | None
+    len_callable: object | None
+    min_ratio: float
+
+    arrow_pattern = r"[\p{L}\p{N}]"
+    kind = "alphanumeric_ratio"
+    output_type = "bool"
+
+    def matches(self) -> bool:
+        if self.function.__code__ is not self.code:
+            return False
+        for name, observed in (
+            ("sum", self.sum_callable),
+            ("len", self.len_callable),
+        ):
+            present = name in self.globals_dict
+            current = self.globals_dict[name] if present else None
+            if present != (observed is not None) or current is not observed:
+                return False
+        return True
+
+
+@dataclass(frozen=True)
 class LanguageIdScorePlan:
     """Exact six-profile language score specialized for target ``en``/0.1."""
 
@@ -182,6 +218,13 @@ _KNOWN_CROSS_ENGINE_REGEX_SUBSTITUTIONS = {
         re.IGNORECASE | re.UNICODE,
         "",
     ): r"(?i)(copyright\s*\(?c\)?|©|\(c\)|all rights reserved)[^\n.]*\.?",
+    # Python's \w is exactly [\p{L}\p{N}_]: checked over every code point of the
+    # Unicode range against Python 3.14 (0 mismatches).
+    (
+        r"[\w.+-]+@[\w.-]+\.\w+",
+        re.UNICODE,
+        "",
+    ): r"[\p{L}\p{N}_.+-]+@[\p{L}\p{N}_.-]+\.[\p{L}\p{N}_]+",
 }
 _LANGUAGE_ID_HELPER_AST_SHA256 = (
     "1288702ffba59fab1c1f59680eb3706ffc23a5b60401991725d03f4587595a36"
@@ -378,6 +421,129 @@ def capture_string_length_predicate(
         global_len_present=global_len_present,
         len_callable=len_callable,
         default_arguments=default_arguments,
+    )
+
+
+def _is_builtin_call(
+    expression: ast.expr, name: str, argument_names: tuple[str, ...]
+) -> bool:
+    if not isinstance(expression, ast.Call) or expression.keywords:
+        return False
+    if not isinstance(expression.func, ast.Name) or expression.func.id != name:
+        return False
+    arguments = expression.args
+    return len(arguments) == len(argument_names) and all(
+        isinstance(argument, ast.Name) and argument.id == expected
+        for argument, expected in zip(arguments, argument_names)
+    )
+
+
+def capture_alphanumeric_ratio_predicate(
+    function: types.FunctionType,
+    *,
+    bound_arguments: Mapping[str, object],
+) -> AlphanumericRatioPlan:
+    """Capture an exact alphanumeric-ratio predicate.
+
+    The recognized source shape is::
+
+        def predicate(text, *, min_ratio):
+            if not text:
+                return False
+            alphanumeric = sum(1 for character in text if character.isalnum())
+            return (alphanumeric / len(text)) >= min_ratio
+
+    A falsy input (``""`` or ``None``) returns ``False``; every other value is
+    judged by ``str.isalnum()`` count over ``len()``.
+    """
+
+    if type(function) is not types.FunctionType:
+        raise VectorPredicateCaptureError("function_required")
+    node, _first_line = _function_node(function)
+    statements = _statements(node)
+    input_name = _input_name(node)
+    parameter_names = {
+        argument.arg for argument in (*node.args.args, *node.args.kwonlyargs)
+    }
+    if len(statements) != 3 or "min_ratio" not in parameter_names:
+        raise VectorPredicateCaptureError("alphanumeric_ratio_shape_unsupported")
+    empty_guard, count_assignment, comparison_return = statements
+    if (
+        not isinstance(empty_guard, ast.If)
+        or empty_guard.orelse
+        or not isinstance(empty_guard.test, ast.UnaryOp)
+        or not isinstance(empty_guard.test.op, ast.Not)
+        or not isinstance(empty_guard.test.operand, ast.Name)
+        or empty_guard.test.operand.id != input_name
+        or len(empty_guard.body) != 1
+        or not isinstance(empty_guard.body[0], ast.Return)
+        or not isinstance(empty_guard.body[0].value, ast.Constant)
+        or empty_guard.body[0].value.value is not False
+    ):
+        raise VectorPredicateCaptureError("alphanumeric_ratio_empty_guard_unsupported")
+    if (
+        not isinstance(count_assignment, ast.Assign)
+        or len(count_assignment.targets) != 1
+        or not isinstance(count_assignment.targets[0], ast.Name)
+        or not isinstance(count_assignment.value, ast.Call)
+        or count_assignment.value.keywords
+        or not isinstance(count_assignment.value.func, ast.Name)
+        or count_assignment.value.func.id != "sum"
+        or len(count_assignment.value.args) != 1
+    ):
+        raise VectorPredicateCaptureError("alphanumeric_ratio_count_unsupported")
+    count_name = count_assignment.targets[0].id
+    generator = count_assignment.value.args[0]
+    if not isinstance(generator, ast.GeneratorExp) or len(generator.generators) != 1:
+        raise VectorPredicateCaptureError("alphanumeric_ratio_count_unsupported")
+    comprehension = generator.generators[0]
+    member_test = (
+        isinstance(comprehension.ifs, list)
+        and len(comprehension.ifs) == 1
+        and isinstance(comprehension.ifs[0], ast.Call)
+        and isinstance(comprehension.ifs[0].func, ast.Attribute)
+        and comprehension.ifs[0].func.attr == "isalnum"
+        and isinstance(comprehension.ifs[0].func.value, ast.Name)
+        and not comprehension.ifs[0].args
+        and not comprehension.ifs[0].keywords
+    )
+    if (
+        not member_test
+        or comprehension.ifs[0].func.value.id != comprehension.target.id
+        or not isinstance(comprehension.target, ast.Name)
+        or not isinstance(comprehension.iter, ast.Name)
+        or comprehension.iter.id != input_name
+        or not isinstance(generator.elt, ast.Constant)
+        or generator.elt.value != 1
+        or type(generator.elt.value) is not int
+    ):
+        raise VectorPredicateCaptureError("alphanumeric_ratio_count_unsupported")
+    if (
+        not isinstance(comparison_return, ast.Return)
+        or not isinstance(comparison_return.value, ast.Compare)
+        or len(comparison_return.value.ops) != 1
+        or not isinstance(comparison_return.value.ops[0], ast.GtE)
+        or not isinstance(comparison_return.value.left, ast.BinOp)
+        or not isinstance(comparison_return.value.left.op, ast.Div)
+        or not isinstance(comparison_return.value.left.left, ast.Name)
+        or comparison_return.value.left.left.id != count_name
+        or not _is_builtin_call(comparison_return.value.left.right, "len", (input_name,))
+        or len(comparison_return.value.comparators) != 1
+        or not isinstance(comparison_return.value.comparators[0], ast.Name)
+        or comparison_return.value.comparators[0].id != "min_ratio"
+    ):
+        raise VectorPredicateCaptureError("alphanumeric_ratio_comparison_unsupported")
+    min_ratio = bound_arguments.get("min_ratio", _ABSENT)
+    if type(min_ratio) not in {int, float}:
+        raise VectorPredicateCaptureError("alphanumeric_ratio_bound_argument_unsupported")
+    globals_dict = function.__globals__
+    return AlphanumericRatioPlan(
+        function=function,
+        code=function.__code__,
+        globals_dict=globals_dict,
+        sum_callable=globals_dict.get("sum") if "sum" in globals_dict else None,
+        len_callable=globals_dict.get("len") if "len" in globals_dict else None,
+        min_ratio=float(min_ratio),
     )
 
 

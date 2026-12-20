@@ -207,12 +207,15 @@ _FINEWEB_LINKS_PATTERN = r"https?://\S+|www\.\S+"
 _FINEWEB_COPYRIGHT_PATTERN = (
     r"(?i)(copyright\s*\(?c\)?|©|\(c\)|all rights reserved)[^\n.]*\.?"
 )
+_EMAIL_PATTERN = r"[\w.+-]+@[\w.-]+\.\w+"
 
 
 def _fineweb_experimental_plan_enabled(plan: Any) -> bool:
     """Fail closed for the three independently validated FineWeb lowerings."""
 
     kind = getattr(plan, "kind", "")
+    if kind == "alphanumeric_ratio":
+        return os.environ.get("UDFJIT_ALPHANUMERIC_RATIO_LOWERING", "0") == "1"
     if kind == "language_id":
         return os.environ.get(
             "UDFJIT_FINEWEB_LANGUAGE_ID_LOWERING",
@@ -226,6 +229,8 @@ def _fineweb_experimental_plan_enabled(plan: Any) -> bool:
     if kind != "regex":
         return True
     pattern = getattr(plan, "pattern", "")
+    if pattern == _EMAIL_PATTERN:
+        return os.environ.get("UDFJIT_EMAIL_LOWERING", "0") == "1"
     if pattern == _FINEWEB_LINKS_PATTERN:
         return os.environ.get(
             "UDFJIT_FINEWEB_LINKS_LOWERING",
@@ -237,6 +242,33 @@ def _fineweb_experimental_plan_enabled(plan: Any) -> bool:
             "0",
         ) == "1"
     return True
+
+
+def _capture_bool_predicate(
+    function: Any,
+    bound_arguments: Any,
+) -> Any:
+    """Capture a unary string predicate as one of the supported bool plans."""
+
+    from python_udf_jit.compiler.vector_predicate import (
+        VectorPredicateCaptureError,
+        capture_alphanumeric_ratio_predicate,
+        capture_language_id_score_predicate,
+        capture_string_length_predicate,
+    )
+
+    last_error: VectorPredicateCaptureError | None = None
+    for capture in (
+        capture_string_length_predicate,
+        capture_language_id_score_predicate,
+        capture_alphanumeric_ratio_predicate,
+    ):
+        try:
+            return capture(function, bound_arguments=bound_arguments)
+        except VectorPredicateCaptureError as error:
+            last_error = error
+    assert last_error is not None
+    raise last_error
 
 
 def _native_expression_lowering(
@@ -262,9 +294,6 @@ def _native_expression_lowering(
         ):
             return _NO_NATIVE_EXPRESSION
         from python_udf_jit.compiler.vector_predicate import (
-            VectorPredicateCaptureError,
-            capture_language_id_score_predicate,
-            capture_string_length_predicate,
             capture_string_transform,
         )
         from python_udf_jit.integration.daft_ray.schema import (
@@ -279,20 +308,18 @@ def _native_expression_lowering(
         if output_type == "string":
             plan = capture_string_transform(resolved.function)
         elif output_type == "bool":
-            try:
-                plan = capture_string_length_predicate(
-                    resolved.function,
-                    bound_arguments=resolved.bound_arguments,
-                )
-            except VectorPredicateCaptureError:
-                plan = capture_language_id_score_predicate(
-                    resolved.function,
-                    bound_arguments=resolved.bound_arguments,
-                )
+            plan = _capture_bool_predicate(
+                resolved.function,
+                resolved.bound_arguments,
+            )
         else:
             return _NO_NATIVE_EXPRESSION
         if not _fineweb_experimental_plan_enabled(plan):
             return _NO_NATIVE_EXPRESSION
+        if getattr(plan, "kind", "") == "alphanumeric_ratio":
+            # The plan defines its own null lane (null text is falsy, so the
+            # predicate returns False); the null guard would turn it into an error.
+            return _apply_native_plan(plan, args[0], resolved.wrapper_guard)
 
         # Constructing a Daft batch UDF is observable framework work even when
         # its expression is later discarded. Prove a supported native shape
@@ -321,6 +348,19 @@ def _apply_native_plan(
     output_type = getattr(plan, "output_type", "string")
     if getattr(plan, "kind", "length") in {"length", "language_id"}:
         output_type = "bool"
+    if getattr(plan, "kind", "") == "alphanumeric_ratio":
+        # Empty and null texts are falsy for the Python predicate, so they are
+        # False; the ``length + (length == 0)`` denominator keeps 0 / 0 unevaluated.
+        length = expression.length()
+        ratio = expression.regexp_count(plan.arrow_pattern) / (
+            length + (length == 0)
+        )
+        return _NativeExpressionProof(
+            ((ratio >= plan.min_ratio) & (length > 0)).fill_null(False),
+            wrapper_guard,
+            plan,
+            "alphanumeric_ratio",
+        )
     if output_type == "string":
         if plan.kind == "translation":
             for source, replacement in plan.replacements:
@@ -497,9 +537,6 @@ def _legacy_batch_native_expression(
         ):
             return _NO_NATIVE_EXPRESSION
         from python_udf_jit.compiler.vector_predicate import (
-            VectorPredicateCaptureError,
-            capture_language_id_score_predicate,
-            capture_string_length_predicate,
             capture_string_transform,
         )
         from python_udf_jit.integration.daft_ray.schema import (
@@ -518,16 +555,10 @@ def _legacy_batch_native_expression(
         if output_type == "string":
             plan = capture_string_transform(resolved.function)
         elif output_type == "bool":
-            try:
-                plan = capture_string_length_predicate(
-                    resolved.function,
-                    bound_arguments=resolved.bound_arguments,
-                )
-            except VectorPredicateCaptureError:
-                plan = capture_language_id_score_predicate(
-                    resolved.function,
-                    bound_arguments=resolved.bound_arguments,
-                )
+            plan = _capture_bool_predicate(
+                resolved.function,
+                resolved.bound_arguments,
+            )
         else:
             return _NO_NATIVE_EXPRESSION
         if not _fineweb_experimental_plan_enabled(plan):

@@ -81,6 +81,7 @@ class ColumnarRuntimeCounters:
     native_expression_regex_plans: int = 0
     native_expression_language_id_plans: int = 0
     native_expression_length_plans: int = 0
+    native_expression_alphanumeric_ratio_plans: int = 0
     native_expression_guard_checks: int = 0
     native_expression_guard_misses: int = 0
     native_expression_fallback_rebuilds: int = 0
@@ -176,6 +177,7 @@ def record_native_expression_lowering(kind: str) -> None:
         "native_expression_regex_plans",
         "native_expression_language_id_plans",
         "native_expression_length_plans",
+        "native_expression_alphanumeric_ratio_plans",
     }:
         raise ValueError("native_expression_kind_unsupported")
     setattr(_COUNTERS, field, getattr(_COUNTERS, field) + 1)
