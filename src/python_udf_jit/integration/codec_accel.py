@@ -180,7 +180,11 @@ def _trace_result(environment: Mapping[str, str], result: ActivationResult) -> N
             f"native_dir={result.native_dir} original_ffmpeg={result.original_ffmpeg}",
             file=sys.stderr,
         )
-    elif result.reason not in {"disabled", "not_target_driver"}:
+    elif result.reason not in {
+        "disabled",
+        "not_target_driver",
+        "already_configured",
+    }:
         print(f"[udf-jit-codec] skipped reason={result.reason}", file=sys.stderr)
 
 
@@ -242,11 +246,11 @@ def _activate(
 ) -> ActivationResult:
     if not codec_accel_requested(environment):
         return ActivationResult(False, "disabled")
-    if environment.get(PRELOAD_ENV) or environment.get(ORIGINAL_FFMPEG_ENV):
-        return ActivationResult(False, "already_configured")
     driver = argv[0] if argv else ""
     if not driver or not driver.endswith(manifest.driver_script_suffix):
         return ActivationResult(False, "not_target_driver")
+    if environment.get(PRELOAD_ENV) or environment.get(ORIGINAL_FFMPEG_ENV):
+        return ActivationResult(False, "already_configured")
 
     current_platform = sys.platform if platform_name is None else platform_name
     current_machine = platform.machine() if machine is None else machine

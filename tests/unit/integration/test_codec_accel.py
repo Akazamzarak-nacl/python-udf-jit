@@ -275,6 +275,15 @@ class ActivationTests(unittest.TestCase):
                 [driver],
                 "already_configured",
             )
+            configured_child = _active_environment(paths["native"])
+            configured_child[ca.ORIGINAL_FFMPEG_ENV] = "/usr/bin/ffmpeg"
+            self._assert_reason(
+                manifest,
+                paths,
+                configured_child,
+                ["python"],
+                "not_target_driver",
+            )
             self._assert_reason(
                 manifest,
                 paths,
