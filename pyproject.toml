@@ -16,4 +16,4 @@ udfjitctl = "python_udf_jit.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"python_udf_jit.resources" = ["*.pth"]
+"python_udf_jit.resources" = ["*.pth", "*.json", "codec_arm64/*"]

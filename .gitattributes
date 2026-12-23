@@ -11,6 +11,7 @@
 *.hpp text eol=lf
 *.sh text eol=lf
 *.pth text eol=lf
+src/python_udf_jit/resources/codec_arm64/ffmpeg text eol=lf
 *.md text eol=lf
 *.rst text eol=lf
 *.txt text eol=lf

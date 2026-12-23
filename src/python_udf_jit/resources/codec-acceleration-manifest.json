@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "artifact_kind": "codec-acceleration-manifest",
+  "target": {
+    "platform": "linux",
+    "machine": "aarch64",
+    "cpu_features": [
+      "asimd",
+      "asimddp",
+      "asimdhp",
+      "atomics",
+      "i8mm"
+    ]
+  },
+  "driver_script": {
+    "suffix": "build_nusc_h265_rosbag.py",
+    "sha256": "739967e124c240d2313fc3783e33c6cec8c8236019ac0102b8fb27c840138954"
+  },
+  "original": {
+    "ffmpeg_sha256": "ea0ae686ce0a22e935b0e84c894a977a041d69878db47fe199abff726a1d8833",
+    "libx265": {
+      "filename": "libx265.so.199",
+      "sha256": "9aaa8722262eb766d0244b559434a6719b69092594e54005aee890095ebdbf4c"
+    }
+  },
+  "native": {
+    "wrapper": {
+      "filename": "ffmpeg",
+      "sha256": "2507c555b7172b73d9832dbe92301abb849e3783efca15afb1fa15c388847087"
+    },
+    "libx265": {
+      "filename": "libx265.so.199",
+      "sha256": "864ab4a6d8fa7aa3b149e7c6e949ecbe14ef55c12afca7619c63e0156e3d32cc"
+    }
+  }
+}
