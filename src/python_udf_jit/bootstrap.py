@@ -91,6 +91,18 @@ def install_post_import_hook(
 def bootstrap_from_environment() -> PostImportHook | None:
     """Lightweight `.pth` entry: never import Daft/Ray in off mode or eagerly."""
 
+    # Codec acceleration has its own switch and is independent from UDFJIT_MODE:
+    # it must activate even when the scalar JIT path is off.
+    if os.environ.get("UDFJIT_CODEC_ACCEL", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        from python_udf_jit.integration import codec_accel
+
+        codec_accel.activate_from_environment()
+
     if os.environ.get("UDFJIT_MODE", "off") == "off":
         return None
 
