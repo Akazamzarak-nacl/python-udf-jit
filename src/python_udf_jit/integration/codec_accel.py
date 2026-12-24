@@ -27,6 +27,8 @@ from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from python_udf_jit.integration.codec_accel_elf import check_native_library
+
 ENABLE_ENV = "UDFJIT_CODEC_ACCEL"
 NATIVE_DIR_ENV = "UDFJIT_CODEC_NATIVE_DIR"
 TRACE_ENV = "AD_DAFT_TRACE"
@@ -38,6 +40,7 @@ _NATIVE_DIRNAME = "codec_arm64"
 _RESOURCES_DIR = Path(__file__).resolve().parent.parent / "resources"
 _TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_NATIVE_LIBRARY_FILENAME = re.compile(r"^libx265\.so\.\d+$")
 
 
 class CodecAccelError(RuntimeError):
@@ -135,6 +138,9 @@ def _parse_manifest(document: object) -> CodecAccelManifest:
     native = _mapping(root["native"], {"wrapper", "libx265"})
     wrapper = _mapping(native["wrapper"], {"filename", "sha256"})
     native_lib = _mapping(native["libx265"], {"filename", "sha256"})
+    native_libx265_filename = _string(native_lib["filename"])
+    if _NATIVE_LIBRARY_FILENAME.fullmatch(native_libx265_filename) is None:
+        raise _invalid_manifest()
 
     return CodecAccelManifest(
         schema_version=1,
@@ -149,7 +155,7 @@ def _parse_manifest(document: object) -> CodecAccelManifest:
         original_libx265_sha256=_sha256_value(original_lib["sha256"]),
         wrapper_filename=_string(wrapper["filename"]),
         wrapper_sha256=_sha256_value(wrapper["sha256"]),
-        native_libx265_filename=_string(native_lib["filename"]),
+        native_libx265_filename=native_libx265_filename,
         native_libx265_sha256=_sha256_value(native_lib["sha256"]),
     )
 
@@ -227,10 +233,20 @@ def _native_artifact_issue(folder: Path, manifest: CodecAccelManifest) -> str | 
         or not os.access(wrapper, os.X_OK)
     ):
         return "native_artifact_missing"
-    if _sha256_file(library) != manifest.native_libx265_sha256:
+    try:
+        library_payload = library.read_bytes()
+    except OSError:
+        return "native_artifact_fingerprint_mismatch"
+    if _sha256_bytes(library_payload) != manifest.native_libx265_sha256:
         return "native_artifact_fingerprint_mismatch"
     if _sha256_file(wrapper) != manifest.wrapper_sha256:
         return "native_artifact_fingerprint_mismatch"
+    self_check = check_native_library(
+        library_payload,
+        manifest.native_libx265_filename,
+    )
+    if self_check.issue is not None:
+        return self_check.issue
     return None
 
 
@@ -420,6 +436,12 @@ def install_native_artifacts(
     library = _read_native_library_bytes(Path(source), active_manifest)
     if _sha256_bytes(library) != active_manifest.native_libx265_sha256:
         raise CodecAccelError("native_libx265_fingerprint_mismatch")
+    self_check = check_native_library(
+        library,
+        active_manifest.native_libx265_filename,
+    )
+    if self_check.issue is not None:
+        raise CodecAccelError(self_check.issue)
 
     wrapper_path = _packaged_wrapper_path()
     try:
@@ -501,12 +523,59 @@ def _parser() -> argparse.ArgumentParser:
         help="Validate the manifest and installed native artifacts.",
     )
     verify.add_argument("--native-dir", type=Path, default=None)
+
+    from python_udf_jit.integration import codec_accel_build
+
+    build = commands.add_parser(
+        "build",
+        help="Build the patched AArch64 x265 library from Debian source archives.",
+    )
+    build.add_argument("--source-dir", type=Path, default=None)
+    build.add_argument(
+        "--download-base-url",
+        default=codec_accel_build.DEFAULT_DOWNLOAD_BASE_URL,
+    )
+    build.add_argument("--build-dir", type=Path, default=None)
+    build.add_argument("--output", type=Path, default=None)
+    build.add_argument("--jobs", type=int, default=codec_accel_build.DEFAULT_JOBS)
+
+    compare = commands.add_parser(
+        "compare",
+        help="Compare HEVC and bag outputs from two build directories.",
+    )
+    compare.add_argument("baseline", type=Path)
+    compare.add_argument("candidate", type=Path)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = _parser().parse_args(argv)
+    if arguments.command == "compare":
+        from python_udf_jit.integration import codec_accel_compare
+
+        try:
+            report = codec_accel_compare.compare_directories(
+                arguments.baseline,
+                arguments.candidate,
+            )
+        except (OSError, ValueError) as error:
+            print(f"codec_accel compare: {error}", file=sys.stderr)
+            return 2
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0 if report["identical"] else 1
     try:
+        if arguments.command == "build":
+            from python_udf_jit.integration import codec_accel_build
+
+            document = codec_accel_build.build_native_library(
+                source_dir=arguments.source_dir,
+                download_base_url=arguments.download_base_url,
+                build_dir=arguments.build_dir,
+                output=arguments.output,
+                jobs=arguments.jobs,
+            )
+            print(json.dumps(document, sort_keys=True, separators=(",", ":")))
+            return 0
         if arguments.command == "install":
             resolved = install_native_artifacts(
                 arguments.source,

@@ -11,11 +11,13 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
 from python_udf_jit.bootstrap import bootstrap_from_environment
 from python_udf_jit.integration import codec_accel as ca
+from tests.unit.integration.codec_accel_fixtures import synthetic_elf
 
 
 def _sha256(path: Path) -> str:
@@ -40,7 +42,7 @@ def _synthetic_fixture(root: Path):
     wrapper.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
     wrapper.chmod(0o755)
     native_lib = native / "libx265.so.199"
-    native_lib.write_bytes(b"x265-native")
+    native_lib.write_bytes(synthetic_elf())
 
     manifest = ca.CodecAccelManifest(
         schema_version=1,
@@ -122,6 +124,7 @@ class ManifestTests(unittest.TestCase):
             lambda document: document["target"].update(cpu_features=[]),
             lambda document: document["target"].update(cpu_features=["asimd", 1]),
             lambda document: document["driver_script"].update(sha256="abc"),
+            lambda document: document["native"]["libx265"].update(filename="x265.so.199"),
             lambda document: document.update(unexpected=True),
         ]
         for mutate in mutations:
@@ -429,6 +432,43 @@ class ActivationTests(unittest.TestCase):
                 "native_artifact_fingerprint_mismatch",
             )
 
+    def test_activation_rejects_wrong_native_soname_and_abi(self) -> None:
+        cases = (
+            (synthetic_elf(soname="libx265.so.216"), "native_soname_mismatch"),
+            (
+                synthetic_elf(
+                    symbols=("x265_api_get_216", "x265_encoder_open_199")
+                ),
+                "native_abi_mismatch",
+            ),
+            (
+                synthetic_elf(
+                    symbols=("x265_api_get_199", "x265_encoder_open_216")
+                ),
+                "native_abi_mismatch",
+            ),
+            (synthetic_elf(machine=62), "native_arch_mismatch"),
+            (synthetic_elf(object_type=2), "native_elf_invalid"),
+            (b"not-an-elf", "native_elf_invalid"),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for index, (payload, reason) in enumerate(cases):
+                with self.subTest(index=index, reason=reason):
+                    manifest, paths = _synthetic_fixture(root / f"case{index}")
+                    paths["native_lib"].write_bytes(payload)
+                    manifest = replace(
+                        manifest,
+                        native_libx265_sha256=hashlib.sha256(payload).hexdigest(),
+                    )
+                    self._assert_reason(
+                        manifest,
+                        paths,
+                        _active_environment(paths["native"]),
+                        [str(paths["driver"])],
+                        reason,
+                    )
+
     def test_activate_from_environment_is_fail_open(self) -> None:
         with mock.patch.object(ca, "load_manifest", side_effect=AssertionError):
             result = ca.activate_from_environment(
@@ -474,7 +514,7 @@ class InstallTests(unittest.TestCase):
     def test_installs_from_wheel_and_directory_idempotently(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            library = b"x265-native-payload"
+            library = synthetic_elf()
             manifest = self._manifest_with_packaged_wrapper(library)
             wheel = root / "runtime.whl"
             with zipfile.ZipFile(wheel, "w") as archive:
@@ -515,7 +555,7 @@ class InstallTests(unittest.TestCase):
     def test_rejects_unverified_or_missing_sources(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            manifest = self._manifest_with_packaged_wrapper(b"expected")
+            manifest = self._manifest_with_packaged_wrapper(synthetic_elf())
             wrong_wheel = root / "wrong.whl"
             with zipfile.ZipFile(wrong_wheel, "w") as archive:
                 archive.writestr("_ad_arm64/libx265.so.199", b"wrong")
@@ -561,6 +601,78 @@ class InstallTests(unittest.TestCase):
         document = json.loads(output.getvalue())
         self.assertEqual(document["status"], "fail")
         self.assertEqual(document["reason_code"], "native_dir_invalid")
+
+    def test_install_and_verify_reject_bad_native_library_self_check(self) -> None:
+        cases = (
+            (synthetic_elf(soname="libx265.so.216"), "native_soname_mismatch"),
+            (
+                synthetic_elf(
+                    symbols=("x265_api_get_216", "x265_encoder_open_199")
+                ),
+                "native_abi_mismatch",
+            ),
+            (b"not-an-elf", "native_elf_invalid"),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for index, (payload, reason) in enumerate(cases):
+                with self.subTest(index=index, reason=reason):
+                    case_root = root / f"case{index}"
+                    case_root.mkdir()
+                    manifest = self._manifest_with_packaged_wrapper(payload)
+                    source = case_root / "libx265.so.199"
+                    source.write_bytes(payload)
+
+                    with self.assertRaises(ca.CodecAccelError) as raised:
+                        ca.install_native_artifacts(
+                            source,
+                            case_root / "target",
+                            manifest=manifest,
+                        )
+                    self.assertEqual(raised.exception.reason_code, reason)
+
+                    native_dir = case_root / "verify"
+                    native_dir.mkdir()
+                    (native_dir / "libx265.so.199").write_bytes(payload)
+                    (native_dir / "ffmpeg").write_bytes(
+                        ca._packaged_wrapper_path().read_bytes()
+                    )
+                    os.chmod(native_dir / "ffmpeg", 0o755)
+                    with self.assertRaises(ca.CodecAccelError) as raised:
+                        ca.verify_native_artifacts(native_dir, manifest=manifest)
+                    self.assertEqual(raised.exception.reason_code, reason)
+
+                    output = io.StringIO()
+                    with contextlib.redirect_stdout(output), mock.patch.object(
+                        ca, "load_manifest", return_value=manifest
+                    ):
+                        code = ca.main(
+                            [
+                                "install",
+                                "--source",
+                                str(source),
+                                "--native-dir",
+                                str(case_root / "cli"),
+                            ]
+                        )
+                    self.assertEqual(code, 2)
+                    self.assertEqual(
+                        json.loads(output.getvalue())["reason_code"],
+                        reason,
+                    )
+
+                    output = io.StringIO()
+                    with contextlib.redirect_stdout(output), mock.patch.object(
+                        ca, "load_manifest", return_value=manifest
+                    ):
+                        code = ca.main(
+                            ["verify", "--native-dir", str(native_dir)]
+                        )
+                    self.assertEqual(code, 2)
+                    self.assertEqual(
+                        json.loads(output.getvalue())["reason_code"],
+                        reason,
+                    )
 
 
 class BootstrapIntegrationTests(unittest.TestCase):
