@@ -5,7 +5,7 @@
 | 项目 | 内容 |
 | --- | --- |
 | 目的 | 说明如何让五项加速在统一入口（`scripts/pipelines/run_primary_pipeline.py`）下生效：批式 UDF 的原生表达式替换、MinHash 去重的并查集归组、过滤器的进程池、进程池任务的最少在途分配，以及 Lance 的并行写出（并行写出会改变输出文件的数量，暂不推荐，见第 9 节） |
-| 适用代码 | 分支 `feat/batch-udf-native-expression-and-minhash-union-find`，基于 `master` 的 `7055182a29c` |
+| 适用代码 | 分支 `feat/batch-udf-native-expression-and-minhash-union-find`，基于 `master` 的 `7055182a29c`；视频窗口融合（第 3、5.7、8 节）在基于该分支的 `feat/video-fused-decode-tensor` 上 |
 | 适用环境 | Python 3.14.3、Daft 0.7.2、Ray 2.55.0、PyArrow 22.0.0、pylance 7.0.0；也在与验收规格一致的软件版本（Python 3.11.18、Daft 0.7.2、Ray 2.48.0、PyArrow 22.0.0、pylance 8.0.1）上验证过，见 `docs/design/2026-12-21-acceptance-aligned-environment.md`；管线仓库 volc_operator_sim（`8bd1ac5fe410`） |
 | 验证环境 | 204 服务器，按验收配置运行（`cross_arch` 档，168 核，168 个分区，内存数值按 204 的条件调小），FineWeb-Edu 前 10 万行和前 1000 万行；2026-12-21 起的 1000 万行数据在与验收规格一致的软件版本下测得 |
 | 状态 | 实验性；未经 python-udf-jit 维护者审查 |
@@ -40,7 +40,10 @@
 | `UDFJIT_ACTOR_POOL_DISPATCH` | `least-loaded` | Daft 进程池的每个任务交给在途任务最少的进程 | 不设置时使用 Daft 原来的随机分配 |
 | `UDFJIT_LANCE_SINK_WORKERS` | 2 或更大的整数 | 写出 Lance 的进程数。每个分区最多切成这么多片并行写出，每片是一个文件。暂不推荐，见第 9 节 | 不设置时由一个进程串行写出，每个分区一个文件 |
 | `UDFJIT_LANCE_SINK_MIN_ROWS` | 正整数 | 并行写出时每片的最少行数 | `4096` |
-| `UDFJIT_COLUMNAR_DIAGNOSTIC_DIR` | 一个可写的目录 | 把替换计划、并行写出和任务分配的计数写到这个目录，用于确认生效 | 不记录 |
+| `UDFJIT_VIDEO_FUSE_DECODE_TENSOR` | `1` | ADS 视频 dataloader 的解码 UDF 与张量组装 UDF 融合为一个进程池，像素不跨进程，主进程分块取回张量。只对 Ray 下的 worker 张量模式、`b2` 与 `e` 两条路线生效，其他情况走管线原来的窗口 | `0`，使用管线原来的两段式计划 |
+| `UDFJIT_VIDEO_COLLECT_VIEWS` | `1` | 管线原来的两段式计划下，主进程按 Arrow 块取张量的只读视图，不再整体拷贝 | `0`，与管线一样先 `combine_chunks` |
+| `UDFJIT_VIDEO_FUSED_POOL` | `actors` 或 `tasks` | 融合 UDF 用解码 UDF 原来的进程池（默认），或者不用进程池、在 Ray 任务里执行。`tasks` 在 204 上更慢，只作实验 | `actors` |
+| `UDFJIT_COLUMNAR_DIAGNOSTIC_DIR` | 一个可写的目录 | 把替换计划、并行写出、任务分配和视频窗口融合的计数写到这个目录，用于确认生效 | 不记录 |
 | `UDFJIT_DIAGNOSTICS` | `off` | 关闭深度诊断。测量性能时保持关闭 | `off` |
 | `PYTHONJITUDFDIAGNOSTICS` | `0` | 同上，工作进程一侧的开关 | 不设置 |
 
@@ -252,6 +255,27 @@ tr '\r' '\n' < <out>/pipeline.log | grep -m1 -o 'InMemoryScan->[^:]*DistributedA
 
 关闭加速时是 7；启用的替换越多，这个数字越小。
 
+### 5.7 确认视频窗口融合已生效
+
+视频窗口融合在分支 `feat/video-fused-decode-tensor` 上，它基于本分支，见 `docs/design/2026-12-27-video-fused-decode-tensor.md`。前提是 `UDFJIT_MODE=auto`、`UDFJIT_VIDEO_FUSE_DECODE_TENSOR=1`，并且设置了 `UDFJIT_COLUMNAR_DIAGNOSTIC_DIR`。生效时，诊断目录里有名为 `video-fused-<进程号>.json` 的文件；主进程写出的那个文件里 `windows_fused` 是按融合方式处理的窗口数，`batches_fused` 是处理的 batch 数，`fallbacks` 是回退到管线原来窗口的次数。
+
+```bash
+python3 - <<'PY'
+import glob, json
+fused = batches = fallbacks = 0
+for path in glob.glob("<诊断目录>/video-fused-*.json"):
+    body = json.load(open(path))
+    fused += body["windows_fused"]
+    batches += body["batches_fused"]
+    fallbacks += body["fallbacks"]
+    if body["fallback_reasons"]:
+        print("回退原因:", body["fallback_reasons"])
+print("融合处理的窗口:", fused, " batch:", batches, " 回退:", fallbacks)
+PY
+```
+
+融合生效时 `fallbacks` 为 0。每个融合进程写出的文件里 `fused_decode_s` 与 `fused_assemble_s` 是它在解码与组装上分别用去的秒数。回退原因里出现某个管线函数名（例如 `_make_b2`），说明管线代码已经更新，需要重新核对设计说明第 3.3 节的指纹；出现 `runner_not_ray` 或 `no_worker_tensor_size`，说明这次运行不在融合覆盖的范围内。管线自己的 `VOLC_ADS_UDF_TRACE=1` 打开时，结果文件里每个窗口的 `udf_trace` 会多出一个 `udfjit_fused` 阶段。
+
 ## 6. 关闭与回退
 
 | 目标 | 做法 |
@@ -262,6 +286,8 @@ tr '\r' '\n' < <out>/pipeline.log | grep -m1 -o 'InMemoryScan->[^:]*DistributedA
 | 只关闭进程池任务的最少在途分配 | 去掉 `UDFJIT_ACTOR_POOL_DISPATCH`，或把它设为 `off` |
 | 只关闭原生表达式替换 | 把 `UDFJIT_COLUMNAR` 设为 `0` |
 | 只关闭 Lance 并行写出 | 去掉 `UDFJIT_LANCE_SINK_WORKERS`，或把它设为 `0` 或 `1` |
+| 只关闭视频窗口融合 | 去掉 `UDFJIT_VIDEO_FUSE_DECODE_TENSOR`，或把它设为 `0`；`UDFJIT_VIDEO_COLLECT_VIEWS=1` 仍然有效 |
+| 只关闭视频窗口的分块取回 | 去掉 `UDFJIT_VIDEO_COLLECT_VIEWS`，或把它设为 `0`；融合窗口始终分块取回 |
 | 恢复某一个被替换的步骤 | 把对应的 `*_LOWERING` 变量设为 `0` |
 
 环境变量在进程启动时读取，修改后需要重新启动作业。
@@ -277,9 +303,10 @@ PYTHONPATH=src python3.14 -m unittest tests.unit.integration.daft_ray.test_filte
 PYTHONPATH=src python3.14 -m unittest tests.unit.integration.daft_ray.test_legacy_batch_native_expression -v
 PYTHONPATH=src python3.14 -m unittest tests.unit.integration.daft_ray.test_lance_parallel_sink -v
 PYTHONPATH=src python3.14 -m unittest tests.unit.integration.daft_ray.test_actor_pool_dispatch -v
+PYTHONPATH=src python3.14 -m unittest tests.unit.integration.daft_ray.test_video_fused_window -v
 ```
 
-这五个文件是基于 `unittest` 的测试，不需要安装 pytest。后四个文件需要 Daft，Lance 并行写出的测试还需要 pyarrow 和 pylance，任务分配的最后一个测试还需要 Ray，批式 UDF 替换的测试还安装捕获层钩子，需要在前面表格所列的锁定环境中运行。把命令里的 `python3.14` 换成 Python 3.11.18 环境的解释器，可以在与验收规格一致的软件版本下运行这些测试。
+这六个文件是基于 `unittest` 的测试，不需要安装 pytest。后四个文件需要 Daft，Lance 并行写出的测试还需要 pyarrow 和 pylance，任务分配的最后一个测试还需要 Ray，批式 UDF 替换的测试还安装捕获层钩子，需要在前面表格所列的锁定环境中运行；视频窗口融合的测试不需要 Daft、Ray 和管线仓库，只有分块取回的三个用例需要 pyarrow 和 numpy。把命令里的 `python3.14` 换成 Python 3.11.18 环境的解释器，可以在与验收规格一致的软件版本下运行这些测试。
 
 ## 8. 性能数据
 
@@ -407,6 +434,8 @@ PYTHONPATH=src python3.14 -m unittest tests.unit.integration.daft_ray.test_actor
 - 全部启用时生效的替换计划共 6 个：去 HTML、去链接、去版权、标点规范化、空白规范化和长度过滤。执行计划第一个阶段里的 Python mapper 阶段从 7 个减到 2 个，剩下的是去邮箱和 Unicode 修复。
 - 五次运行（不启用 2 次、全部启用 3 次）的输出逐行相同，都是 99879 行。
 - 本文第 5 节和第 7 节的命令已经在 204 上按文档执行过一遍，输出与文中描述一致。
+
+**ADS 视频 dataloader 的计时窗口（B2 路线），2026-12-27 在 204 上的交替对比。** 环境是 Python 3.11.18、Daft 0.7.2、Ray 2.48.0、PyAV 17.1.0，64 个 Ray 处理器，s0 档关键帧的 `r1` 请求复制 8 份（296 个 batch、5328 个目标帧）放在一个窗口里，三种配置交替运行 3 轮：基线（`UDFJIT_MODE` 未设置）的窗口墙钟是 43.9、40.7、36.3 秒，只开 `UDFJIT_VIDEO_COLLECT_VIEWS=1` 是 35.7、36.9、37.4 秒，开 `UDFJIT_VIDEO_FUSE_DECODE_TENSOR=1` 是 21.7、20.7、22.8 秒（平均 40.3 秒对 21.7 秒，1.85 倍）。592 个 batch 的规模各运行 1 次：基线 89.1 秒，融合后 29.1 秒（3.06 倍）。每次运行管线自带的检查全部通过，目标帧的 sha256 与基线逐个一致。引擎路线与 B1 路线没有实测，详见 `docs/design/2026-12-27-video-fused-decode-tensor.md` 第 6 节。
 
 ## 9. 注意事项
 

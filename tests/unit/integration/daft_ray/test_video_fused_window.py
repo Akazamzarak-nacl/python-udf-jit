@@ -41,7 +41,6 @@ from python_udf_jit.integration.daft_ray.video_fused_window import (
     collect_window,
     fused_pool,
     make_fused_udf,
-    run_window_dispatch,
     install_video_window,
     uninstall_video_window,
 )
