@@ -48,11 +48,28 @@ fused stage next to the stages it replaces.
 actor pool built with the pipeline's own ``daft.cls`` options; ``tasks`` runs the UDF inside the
 Ray tasks that process the partitions, without an actor pool, with ``udf_concurrency``
 partitions.
+
+``UDFJIT_VIDEO_PLAN`` selects where the B2 plan groups the stream rows per batch. ``pipeline``
+(the default) repartitions the stream groups with the pipeline's partition count and then groups
+them per batch, as the pipeline's own two-stage plan does. ``group-first`` groups them per batch
+right after the joins and repartitions the batch rows once, which removes one shuffle between the
+joins and the fused UDF, and it gives every batch of the window its own partition, because Daft
+hands the actor pool one call per micro-partition at a time. Both plans aggregate the same rows
+with the same expressions, so every batch reaches the fused UDF with the same stream groups; only
+the order of the groups inside a batch may differ, which the decode and the assembly do not
+depend on. ``UDFJIT_VIDEO_FUSED_PARTITIONS`` overrides the number of partitions.
+
+``UDFJIT_VIDEO_WORKER_STARTUP=lance-namespace`` trims the Lance namespace REST client, which
+``import lance`` loads although the dataloader opens its tables by path only, out of the import
+in the fused actor processes; the driver keeps the full import.
 """
 from __future__ import annotations
 
+import importlib.abc
+import importlib.util
 import json
 import os
+import sys
 import threading
 import time
 from collections import defaultdict
@@ -62,11 +79,21 @@ from typing import Any
 ENV_VIDEO_FUSE = "UDFJIT_VIDEO_FUSE_DECODE_TENSOR"
 ENV_VIDEO_COLLECT_VIEWS = "UDFJIT_VIDEO_COLLECT_VIEWS"
 ENV_VIDEO_FUSED_POOL = "UDFJIT_VIDEO_FUSED_POOL"
+ENV_VIDEO_PLAN = "UDFJIT_VIDEO_PLAN"
+ENV_VIDEO_FUSED_PARTITIONS = "UDFJIT_VIDEO_FUSED_PARTITIONS"
+ENV_VIDEO_WORKER_STARTUP = "UDFJIT_VIDEO_WORKER_STARTUP"
 MODE_VARIABLE = "UDFJIT_MODE"
 TARGET_MODULE = "runner.ad_video_gop_dataloader"
 WINDOW_FUNCTION = "_run_window"
 POOL_ACTORS = "actors"
 POOL_TASKS = "tasks"
+PLAN_PIPELINE = "pipeline"
+PLAN_GROUP_FIRST = "group-first"
+TRIM_LANCE_NAMESPACE = "lance-namespace"
+STARTUP_TRIMS = {TRIM_LANCE_NAMESPACE}
+# The generated REST client that ``import lance`` loads through ``lance_namespace`` although the
+# dataloader only opens datasets by path; it is about 0.47 s of every worker's first call.
+LANCE_REST_CLIENT = "lance_namespace_urllib3_client"
 TRACE_STAGE = "udfjit_fused"
 DIAGNOSTIC_PREFIX = "video-fused-"
 # The columns each decode UDF reads, in the order its batch method takes them.
@@ -123,10 +150,24 @@ _stats: dict[str, Any] = {
     "collect_s": 0.0,
     "fused_decode_s": 0.0,
     "fused_assemble_s": 0.0,
+    "plan_build_s": 0.0,
+    "plan_pipeline_windows": 0,
+    "plan_group_first_windows": 0,
+    "plan_value_unknown": 0,
+    "fused_partitions": 0,
+    "fused_partitions_override": 0,
+    "fused_partitions_invalid": 0,
+    "startup_trim_installed": 0,
+    "startup_trim_too_late": 0,
+    "startup_trim_failed": 0,
+    "startup_trim_unknown": 0,
+    "startup_import_lance_failed": 0,
+    "startup_import_lance_s": 0.0,
 }
 _fallback_reasons: dict[str, int] = {}
 _pipeline_reason: str | None = None
 _pipeline_checked = False
+_startup_done = False
 
 
 def _enabled(name: str) -> bool:
@@ -150,6 +191,143 @@ def fused_pool() -> str:
 
     value = os.environ.get(ENV_VIDEO_FUSED_POOL, "").strip().lower()
     return value if value in {POOL_ACTORS, POOL_TASKS} else POOL_ACTORS
+
+
+def video_plan() -> str:
+    """``pipeline`` (the default) or ``group-first``; any other value counts and selects the default.
+
+    ``pipeline`` repartitions the stream groups with the pipeline's partition count and then
+    groups them per batch, which is the order of ``_b2_query`` followed by the batch grouping of
+    ``_run_worker_tensor_window``: two shuffles after the joins. ``group-first`` groups the stream
+    groups per batch right after the joins and repartitions the batch rows once, so the window
+    pays one shuffle instead of two before the fused UDF.
+    """
+
+    value = os.environ.get(ENV_VIDEO_PLAN, "").strip().lower()
+    if value in {PLAN_PIPELINE, PLAN_GROUP_FIRST}:
+        return value
+    if value:
+        _count("plan_value_unknown")
+    return PLAN_PIPELINE
+
+
+def fused_partitions(cfg: Any, batches: int = 0, plan: str = PLAN_PIPELINE) -> int:
+    """The number of partitions the fused UDF reads.
+
+    ``UDFJIT_VIDEO_FUSED_PARTITIONS`` overrides everything. Otherwise the ``pipeline`` plan keeps
+    the pipeline's partition count, and the ``group-first`` plan gives every batch its own
+    partition (``batches`` is the number of batches of the window): Daft hands the actor pool one
+    call per micro-partition at a time, so partitions of a single batch keep all actors of the
+    pool busy where partitions of several batches leave most of them waiting.
+    """
+
+    raw = os.environ.get(ENV_VIDEO_FUSED_PARTITIONS, "").strip()
+    if raw:
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 0
+        if value >= 1:
+            _count("fused_partitions_override")
+            return value
+        _count("fused_partitions_invalid")
+    if plan == PLAN_GROUP_FIRST and str(getattr(cfg, "runner", "")) == "ray" and batches >= 1:
+        return int(batches)
+    return int(getattr(cfg, "partitions", 1) or 1)
+
+
+def worker_startup_trims() -> set[str]:
+    """The worker startup trims asked for in ``auto`` mode; unknown names are counted and ignored."""
+
+    if os.environ.get(MODE_VARIABLE, "off") != "auto":
+        return set()
+    names = {name.strip().lower() for name in os.environ.get(ENV_VIDEO_WORKER_STARTUP, "").split(",") if name.strip()}
+    if names - STARTUP_TRIMS:
+        _count("startup_trim_unknown")
+    return names & STARTUP_TRIMS
+
+
+# ------------------------------------------------------------------ worker startup
+
+
+class _NotLoaded:
+    """What a trimmed module hands out for any name: a class that refuses to be used."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        raise RuntimeError(f"{type(self).__name__} is not loaded in this process: "
+                           f"{ENV_VIDEO_WORKER_STARTUP}={TRIM_LANCE_NAMESPACE} left its module out of import lance")
+
+
+class _TrimmedModule(ModuleType):
+    """Stands in for a module the worker startup trim left out; names resolve to ``_NotLoaded`` classes."""
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__"):
+            raise AttributeError(name)
+        holder = type(f"{self.__name__}.{name}", (_NotLoaded,), {})
+        setattr(self, name, holder)
+        return holder
+
+
+class _TrimmedLoader(importlib.abc.Loader):
+    def create_module(self, spec: Any) -> ModuleType:
+        return _TrimmedModule(spec.name)
+
+    def exec_module(self, module: ModuleType) -> None:
+        pass
+
+
+class _TrimFinder(importlib.abc.MetaPathFinder):
+    """Answers one package and its submodules from the meta path, before any file is executed."""
+
+    def __init__(self, package: str) -> None:
+        self.package = package
+
+    def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
+        if fullname != self.package and not fullname.startswith(self.package + "."):
+            return None
+        return importlib.util.spec_from_loader(fullname, _TrimmedLoader(), is_package=True)
+
+
+def install_trim(package: str = LANCE_REST_CLIENT) -> bool:
+    """Install the trim for ``package`` in this process; ``False`` when it is already imported."""
+
+    if package in sys.modules or any(isinstance(finder, _TrimFinder) and finder.package == package for finder in sys.meta_path):
+        return False
+    sys.meta_path.insert(0, _TrimFinder(package))
+    return True
+
+
+def _worker_startup() -> None:
+    """Once per fused actor process: trim the Lance REST client out of ``import lance`` and time the import.
+
+    ``import lance`` happens in ``B2Decoder.__init__`` (through ``_BlobReader``) when Daft binds the
+    decode method to this process. Doing it here, before that binding and with the trim in place,
+    keeps the import inside the window but takes the unused client out of it; the import time is
+    counted either way.
+    """
+
+    global _startup_done
+    if _startup_done:
+        return
+    _startup_done = True
+    trims = worker_startup_trims()
+    if TRIM_LANCE_NAMESPACE in trims:
+        try:
+            if install_trim(LANCE_REST_CLIENT):
+                _count("startup_trim_installed")
+            else:
+                _count("startup_trim_too_late")
+        except Exception:
+            _count("startup_trim_failed")
+    t0 = time.perf_counter()
+    try:
+        import lance  # noqa: F401  (the decoder opens its blob table through it)
+    except ImportError:
+        # The decoder raises the same error where it imports the module; nothing is hidden here.
+        _count("startup_import_lance_failed")
+        return
+    _add_time("startup_import_lance_s", time.perf_counter() - t0)
 
 
 def video_window_requested() -> bool:
@@ -182,14 +360,14 @@ def snapshot() -> dict[str, Any]:
 
 
 def reset_for_testing() -> None:
-    """Forget the counters and the cached pipeline check."""
+    """Forget the counters, the cached pipeline check and the per-process startup mark."""
 
-    global _pipeline_reason, _pipeline_checked
+    global _pipeline_reason, _pipeline_checked, _startup_done
     with _lock:
         for key, value in _stats.items():
             _stats[key] = 0.0 if key.endswith("_s") else 0
         _fallback_reasons.clear()
-        _pipeline_reason, _pipeline_checked = None, False
+        _pipeline_reason, _pipeline_checked, _startup_done = None, False, False
 
 
 def _record() -> None:
@@ -354,6 +532,7 @@ def make_fused_udf(module: ModuleType, cfg: Any, decode: Any, assemble: Any, *, 
     class FusedDecodeTensor:
         @daft.method.batch(return_dtype=assemble_func.return_dtype, batch_size=assemble_func.batch_size)
         def __call__(self, plans):
+            _worker_startup()
             decode_call, assemble_call = batch_method(decode), batch_method(assemble)
             if decode_call is None or assemble_call is None:
                 raise TypeError("decode or assemble is not a Daft batch method")
@@ -389,11 +568,11 @@ def make_fused_udf(module: ModuleType, cfg: Any, decode: Any, assemble: Any, *, 
 # ------------------------------------------------------------------ plans
 
 
-def fused_b2_batches(module: ModuleType, frames_uri: Any, requests: list, cfg: Any):
-    """The B2 join and read plan of the pipeline (``_b2_query``), grouped to one row per batch.
+def _b2_groups(module: ModuleType, frames_uri: Any, requests: list) -> Any:
+    """The stream groups of the B2 route: the pipeline's join, read plan and three grouped joins.
 
-    Every group of a batch carries its stream, targets, ranges and GOPs in one struct, so the
-    fused UDF can decode the groups of the batch one after the other in the same process.
+    The same DataFrame as the first half of ``_b2_query``: one row per (batch, stream) with its
+    targets, read ranges and GOPs.
     """
 
     import daft.functions as F
@@ -407,14 +586,61 @@ def fused_b2_batches(module: ModuleType, frames_uri: Any, requests: list, cfg: A
         F.to_struct(col("run_id"), col("read_start"), col("read_end"), col("n_gops")).list_agg().alias("ranges"))
     gop_groups = gops.groupby("batch_id", col("stream_id").alias("group_stream")).agg(
         F.to_struct(col("gop_id"), col("gop_start_offset"), col("gop_end_offset")).list_agg().alias("gops"))
-    groups = target_groups.join(range_groups, on=["batch_id", "group_stream"], how="left") \
+    return target_groups.join(range_groups, on=["batch_id", "group_stream"], how="left") \
         .join(gop_groups, on=["batch_id", "group_stream"], how="left")
-    if cfg.runner == "ray" and cfg.partitions > 1:
-        groups = groups.into_partitions(cfg.partitions)
-    return groups.groupby("batch_id").agg(
-        F.to_struct(*(col(name) for name in DECODER_INPUTS["b2"])).list_agg().alias("udfjit_plans"),
-        col("group_stream").list_agg().alias("group_streams"),
-        col("ranges").list_agg().alias("ranges_l"))
+
+
+def _b2_batch_rows(module: ModuleType, groups: Any, cfg: Any, partitions: int, plan: str) -> Any:
+    """The stream groups of a window as one row per batch, in ``partitions`` partitions.
+
+    Both plans aggregate the same rows with the same expressions, so every batch carries the
+    same stream groups; they differ only in where the single repartition happens. ``pipeline``
+    repartitions the stream groups first and groups them per batch in the shuffle of that
+    grouping; ``group-first`` groups them per batch right away and repartitions the batch rows
+    once. The order of the stream groups inside a batch is the order of the grouping in either
+    plan; the decode UDF reads the ranges of a group in offset order and the assembly sorts the
+    targets by slot, so the window result does not depend on it.
+    """
+
+    import daft.functions as F
+    from daft import col
+
+    def per_batch(rows: Any) -> Any:
+        return rows.groupby("batch_id").agg(
+            F.to_struct(*(col(name) for name in DECODER_INPUTS["b2"])).list_agg().alias("udfjit_plans"),
+            col("group_stream").list_agg().alias("group_streams"),
+            col("ranges").list_agg().alias("ranges_l"))
+
+    repartition = str(getattr(cfg, "runner", "")) == "ray" and partitions > 1
+    if plan == PLAN_PIPELINE:
+        _count("plan_pipeline_windows")
+        if repartition:
+            groups = groups.into_partitions(partitions)
+        return per_batch(groups)
+    _count("plan_group_first_windows")
+    batches = per_batch(groups)
+    if repartition:
+        batches = batches.into_partitions(partitions)
+    return batches
+
+
+def fused_b2_batches(module: ModuleType, frames_uri: Any, requests: list, cfg: Any, partitions: int | None = None):
+    """The B2 join and read plan of the pipeline (``_b2_query``), grouped to one row per batch.
+
+    Every group of a batch carries its stream, targets, ranges and GOPs in one struct, so the
+    fused UDF can decode the groups of the batch one after the other in the same process.
+    ``partitions`` is the number of partitions the fused UDF reads; the default is
+    ``fused_partitions(cfg, batches, plan)``.
+    """
+
+    plan = video_plan()
+    batches = len({row.get("batch_id") for row in requests if isinstance(row, dict)})
+    count = fused_partitions(cfg, batches, plan) if partitions is None else max(1, int(partitions))
+    _count("fused_partitions", count)
+    t0 = time.perf_counter()
+    batches = _b2_batch_rows(module, _b2_groups(module, frames_uri, requests), cfg, count, plan)
+    _add_time("plan_build_s", time.perf_counter() - t0)
+    return batches
 
 
 def fused_e_batches(module: ModuleType, frames_uri: Any, requests: list, cfg: Any, media: Any):
@@ -442,9 +668,10 @@ def fused_table(module: ModuleType, path: str, frames_uri: Any, blob_uri: Any, r
     assemble = module._stage("ad_video_worker_tensor_assemble", module._make_tensor_stage)(cfg)
     if path == "b2":
         decode = module._stage("ad_video_pyav_b2_decode", module._make_b2)(cfg, blob_uri)
-        batches = fused_b2_batches(module, frames_uri, requests, cfg)
-        if pool == POOL_TASKS:
-            batches = batches.into_partitions(_partitions_for_tasks(cfg))
+        # The batch rows are repartitioned once inside the plan builder; the tasks pool reads
+        # ``udf_concurrency`` partitions instead of the pipeline's partition count.
+        batches = fused_b2_batches(module, frames_uri, requests, cfg,
+                                   _partitions_for_tasks(cfg) if pool == POOL_TASKS else None)
         fused = make_fused_udf(module, cfg, decode, assemble, role="b2", pool=pool)
         return batches.select(col("batch_id").alias("tensor_batch_id"), col("group_streams"), col("ranges_l"),
                               fused(col("udfjit_plans")).alias("t")).to_arrow()

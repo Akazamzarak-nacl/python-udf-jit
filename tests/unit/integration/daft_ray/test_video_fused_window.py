@@ -6,6 +6,7 @@ chunk-wise collection test needs pyarrow and numpy and is skipped without them.
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import sys
@@ -32,17 +33,33 @@ from python_udf_jit.integration.daft_ray.video_fused_window import (
     DEPENDS_ON,
     ENV_VIDEO_COLLECT_VIEWS,
     ENV_VIDEO_FUSE,
+    ENV_VIDEO_FUSED_PARTITIONS,
     ENV_VIDEO_FUSED_POOL,
+    ENV_VIDEO_PLAN,
+    ENV_VIDEO_WORKER_STARTUP,
+    LANCE_REST_CLIENT,
     MODE_VARIABLE,
+    TRIM_LANCE_NAMESPACE,
+    PLAN_GROUP_FIRST,
+    PLAN_PIPELINE,
     POOL_TASKS,
     TARGET_MODULE,
     _Column,
+    _b2_batch_rows,
+    _NotLoaded,
+    _TrimFinder,
+    _TrimmedModule,
+    _worker_startup,
     batch_method,
     collect_window,
+    fused_partitions,
     fused_pool,
     make_fused_udf,
     install_video_window,
+    install_trim,
     uninstall_video_window,
+    video_plan,
+    worker_startup_trims,
 )
 
 
@@ -84,6 +101,43 @@ class _Switches(unittest.TestCase):
             self.assertEqual(fused_pool(), POOL_TASKS)
         with _env(**{ENV_VIDEO_FUSED_POOL: "anything"}):
             self.assertEqual(fused_pool(), "actors")
+
+    def test_plan_setting(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(ENV_VIDEO_PLAN, None)
+            self.assertEqual(video_plan(), PLAN_PIPELINE)
+        with _env(**{ENV_VIDEO_PLAN: "Group-First"}):
+            self.assertEqual(video_plan(), PLAN_GROUP_FIRST)
+            self.assertEqual(video.snapshot()["plan_value_unknown"], 0)
+        with _env(**{ENV_VIDEO_PLAN: "sideways"}):
+            self.assertEqual(video_plan(), PLAN_PIPELINE)
+        self.assertEqual(video.snapshot()["plan_value_unknown"], 1)
+
+    def test_fused_partitions_follow_the_pipeline_unless_overridden(self) -> None:
+        cfg = SimpleNamespace(partitions=32)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(ENV_VIDEO_FUSED_PARTITIONS, None)
+            self.assertEqual(fused_partitions(cfg), 32)
+            self.assertEqual(fused_partitions(SimpleNamespace(partitions=None)), 1)
+        with _env(**{ENV_VIDEO_FUSED_PARTITIONS: "296"}):
+            self.assertEqual(fused_partitions(cfg), 296)
+        with _env(**{ENV_VIDEO_FUSED_PARTITIONS: "0"}):
+            self.assertEqual(fused_partitions(cfg), 32)
+        with _env(**{ENV_VIDEO_FUSED_PARTITIONS: "many"}):
+            self.assertEqual(fused_partitions(cfg), 32)
+        counts = video.snapshot()
+        self.assertEqual((counts["fused_partitions_override"], counts["fused_partitions_invalid"]), (1, 2))
+
+    def test_group_first_gives_every_batch_a_partition_by_default(self) -> None:
+        cfg = SimpleNamespace(runner="ray", partitions=32)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(ENV_VIDEO_FUSED_PARTITIONS, None)
+            self.assertEqual(fused_partitions(cfg, 296, PLAN_PIPELINE), 32)
+            self.assertEqual(fused_partitions(cfg, 296, PLAN_GROUP_FIRST), 296)
+            self.assertEqual(fused_partitions(cfg, 0, PLAN_GROUP_FIRST), 32)
+            self.assertEqual(fused_partitions(SimpleNamespace(runner="native", partitions=32), 296, PLAN_GROUP_FIRST), 32)
+        with _env(**{ENV_VIDEO_FUSED_PARTITIONS: "64"}):
+            self.assertEqual(fused_partitions(cfg, 296, PLAN_GROUP_FIRST), 64)
 
     def test_bootstrap_registers_hook_only_when_asked(self) -> None:
         with _env(**{MODE_VARIABLE: "auto"}), mock.patch.dict(os.environ, {}, clear=False):
@@ -390,6 +444,101 @@ class _Dispatch(unittest.TestCase):
         self.assertEqual(self.original.calls, [])
 
 
+class _Rows:
+    """A DataFrame stand-in that records the order of its repartition and its grouping."""
+
+    def __init__(self, log: list, name: str = "groups") -> None:
+        self.log, self.name = log, name
+
+    def into_partitions(self, count: int) -> "_Rows":
+        self.log.append(f"{self.name}.into_partitions({count})")
+        return _Rows(self.log, "parts")
+
+    def groupby(self, *keys: str) -> "_Rows":
+        self.log.append(f"{self.name}.groupby({','.join(keys)})")
+        return self
+
+    def agg(self, *expressions) -> _Rows:
+        self.log.append(f"{self.name}.agg({','.join(e.name for e in expressions)})")
+        return _Rows(self.log, "batches")
+
+
+class _Expression:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def list_agg(self) -> "_Expression":
+        return _Expression(f"{self.name}.list_agg()")
+
+    def alias(self, name: str) -> "_Expression":
+        return _Expression(f"{self.name} as {name}")
+
+
+class _Plan(unittest.TestCase):
+    """The two B2 plans build the same batch rows and differ only in where they repartition."""
+
+    def setUp(self) -> None:
+        video.reset_for_testing()
+        functions = ModuleType("daft.functions")
+        functions.to_struct = lambda *names: _Expression(f"to_struct({','.join(n.name for n in names)})")
+        module = ModuleType("daft")
+        module.col = lambda name: _Expression(f"col({name})")
+        module.functions = functions
+        patcher = mock.patch.dict("sys.modules", {"daft": module, "daft.functions": functions})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.cfg = SimpleNamespace(runner="ray", partitions=32)
+
+    def tearDown(self) -> None:
+        video.reset_for_testing()
+
+    def test_pipeline_plan_repartitions_the_groups_before_the_batch_grouping(self) -> None:
+        log: list[str] = []
+        with _env(**{ENV_VIDEO_PLAN: PLAN_PIPELINE}):
+            rows = _b2_batch_rows(None, _Rows(log), self.cfg, 32, video_plan())
+        self.assertEqual(rows.name, "batches")
+        self.assertEqual(log[:3], ["groups.into_partitions(32)", "parts.groupby(batch_id)", "parts.agg(to_struct(col(group_stream),col(targets),col(ranges),col(gops)).list_agg() as udfjit_plans,col(group_stream).list_agg() as group_streams,col(ranges).list_agg() as ranges_l)"])
+        self.assertEqual(video.snapshot()["plan_pipeline_windows"], 1)
+        self.assertEqual(video.snapshot()["plan_group_first_windows"], 0)
+
+    def test_group_first_plan_groups_per_batch_before_the_single_repartition(self) -> None:
+        log: list[str] = []
+        with _env(**{ENV_VIDEO_PLAN: PLAN_GROUP_FIRST}):
+            rows = _b2_batch_rows(None, _Rows(log), self.cfg, 32, video_plan())
+        self.assertEqual([entry.split(".agg(")[0] for entry in log], ["groups.groupby(batch_id)", "groups", "batches.into_partitions(32)"])
+        self.assertEqual(len(log), 3)
+        self.assertEqual(video.snapshot()["plan_group_first_windows"], 1)
+
+    def test_the_aggregation_is_the_same_in_both_plans(self) -> None:
+        aggregations = []
+        for plan in (PLAN_PIPELINE, PLAN_GROUP_FIRST):
+            log: list[str] = []
+            _b2_batch_rows(None, _Rows(log), self.cfg, 32, plan)
+            aggregations.append([entry for entry in log if ".agg(" in entry][0].split(".agg(")[1])
+        self.assertEqual(aggregations[0], aggregations[1])
+
+    def test_a_single_partition_skips_the_repartition(self) -> None:
+        for plan in (PLAN_PIPELINE, PLAN_GROUP_FIRST):
+            log: list[str] = []
+            _b2_batch_rows(None, _Rows(log), SimpleNamespace(runner="ray", partitions=1), 1, plan)
+            self.assertFalse(any("into_partitions" in entry for entry in log), plan)
+            log = []
+            _b2_batch_rows(None, _Rows(log), SimpleNamespace(runner="native", partitions=32), 32, plan)
+            self.assertFalse(any("into_partitions" in entry for entry in log), plan)
+
+    def test_fused_b2_batches_counts_the_batches_of_the_window(self) -> None:
+        log: list[str] = []
+        requests = [{"batch_id": "a"}, {"batch_id": "b"}, {"batch_id": "a"}]
+        with _env(**{ENV_VIDEO_PLAN: PLAN_GROUP_FIRST}), mock.patch.object(video, "_b2_groups", return_value=_Rows(log)):
+            video.fused_b2_batches(None, "frames", requests, self.cfg)
+        self.assertIn("batches.into_partitions(2)", log)
+        self.assertEqual(video.snapshot()["fused_partitions"], 2)
+        log = []
+        with _env(**{ENV_VIDEO_PLAN: PLAN_GROUP_FIRST}), mock.patch.object(video, "_b2_groups", return_value=_Rows(log)):
+            video.fused_b2_batches(None, "frames", requests, self.cfg, 16)   # the tasks pool passes its own count
+        self.assertIn("batches.into_partitions(16)", log)
+
+
 class _Install(unittest.TestCase):
     def setUp(self) -> None:
         video.reset_for_testing()
@@ -629,6 +778,84 @@ class _CollectWindow(unittest.TestCase):
         self.assertEqual(sorted(tensors), ["b0"])
         self.assertEqual(stats["worker_pids"], [100])
         self.assertEqual(plan.num_rows, 2)
+
+
+class _WorkerStartup(unittest.TestCase):
+    """The worker startup trim keeps one package out of ``import`` and fails loudly if it is used."""
+
+    def setUp(self) -> None:
+        video.reset_for_testing()
+        self.root = tempfile.TemporaryDirectory()
+        self.addCleanup(self.root.cleanup)
+        self.package = "udfjit_fake_rest_client"
+        base = Path(self.root.name)
+        (base / self.package).mkdir()
+        (base / self.package / "__init__.py").write_text("raise AssertionError('the real package executed')\n", encoding="utf-8")
+        (base / self.package / "models.py").write_text("raise AssertionError('the real models executed')\n", encoding="utf-8")
+        path = mock.patch.object(sys, "path", [self.root.name, *sys.path])
+        path.start()
+        self.addCleanup(path.stop)
+        self.addCleanup(self._forget)
+        self.addCleanup(lambda: [sys.meta_path.remove(f) for f in list(sys.meta_path) if isinstance(f, _TrimFinder)])
+
+    def tearDown(self) -> None:
+        video.reset_for_testing()
+
+    def _forget(self) -> None:
+        for name in [n for n in sys.modules if n == self.package or n.startswith(self.package + ".")]:
+            del sys.modules[name]
+
+    def test_switch_lists_the_trims_in_auto_mode_only(self) -> None:
+        with _env(**{MODE_VARIABLE: "auto", ENV_VIDEO_WORKER_STARTUP: "Lance-Namespace, other"}):
+            self.assertEqual(worker_startup_trims(), {TRIM_LANCE_NAMESPACE})
+            self.assertEqual(video.snapshot()["startup_trim_unknown"], 1)
+        with _env(**{MODE_VARIABLE: "off", ENV_VIDEO_WORKER_STARTUP: "lance-namespace"}):
+            self.assertEqual(worker_startup_trims(), set())
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(ENV_VIDEO_WORKER_STARTUP, None)
+            self.assertEqual(worker_startup_trims(), set())
+
+    def test_trimmed_package_and_submodules_never_execute_and_refuse_use(self) -> None:
+        self.assertTrue(install_trim(self.package))
+        self.assertFalse(install_trim(self.package))
+        module = __import__(self.package)
+        self.assertIsInstance(module, _TrimmedModule)
+        from udfjit_fake_rest_client.models import CreateTableRequest  # noqa: F401  (trimmed stand-in)
+        import udfjit_fake_rest_client.api.client as client
+
+        self.assertTrue(issubclass(CreateTableRequest, _NotLoaded))
+        self.assertIsInstance(client, _TrimmedModule)
+        with self.assertRaises(RuntimeError):
+            CreateTableRequest()
+        self.assertIs(__import__(self.package).models.CreateTableRequest, CreateTableRequest)
+        self.assertTrue(all(name.startswith("__") for name in ("__name__", "__spec__")))
+        with self.assertRaises(AttributeError):
+            getattr(module, "__not_there__")
+
+    def test_startup_runs_once_per_process_and_counts_the_trim(self) -> None:
+        lance_available = importlib.util.find_spec("lance") is not None
+        with _env(**{MODE_VARIABLE: "auto", ENV_VIDEO_WORKER_STARTUP: TRIM_LANCE_NAMESPACE}):
+            _worker_startup()
+            _worker_startup()
+        counts = video.snapshot()
+        self.assertEqual((counts["startup_trim_installed"], counts["startup_trim_too_late"], counts["startup_trim_failed"]), (1, 0, 0))
+        self.assertEqual(counts["startup_import_lance_failed"], 0 if lance_available else 1)
+        self.assertEqual(counts["startup_import_lance_s"] > 0, lance_available)
+
+    def test_startup_without_the_switch_leaves_imports_alone(self) -> None:
+        with _env(**{MODE_VARIABLE: "auto"}):
+            _worker_startup()
+        counts = video.snapshot()
+        self.assertEqual((counts["startup_trim_installed"], counts["startup_trim_too_late"]), (0, 0))
+        self.assertFalse(any(isinstance(finder, _TrimFinder) and finder.package == LANCE_REST_CLIENT for finder in sys.meta_path))
+
+    def test_trim_is_too_late_once_the_package_is_imported(self) -> None:
+        fake = ModuleType(LANCE_REST_CLIENT)
+        with mock.patch.dict(sys.modules, {LANCE_REST_CLIENT: fake}):
+            self.assertFalse(install_trim(LANCE_REST_CLIENT))
+            with _env(**{MODE_VARIABLE: "auto", ENV_VIDEO_WORKER_STARTUP: TRIM_LANCE_NAMESPACE}):
+                _worker_startup()
+        self.assertEqual(video.snapshot()["startup_trim_too_late"], 1)
 
 
 if __name__ == "__main__":
