@@ -62,6 +62,14 @@ depend on. ``UDFJIT_VIDEO_FUSED_PARTITIONS`` overrides the number of partitions.
 ``UDFJIT_VIDEO_WORKER_STARTUP=lance-namespace`` trims the Lance namespace REST client, which
 ``import lance`` loads although the dataloader opens its tables by path only, out of the import
 in the fused actor processes; the driver keeps the full import.
+
+``UDFJIT_VIDEO_RESIZE`` replaces the resizer of the pipeline's ``TensorAssembler`` inside the fused
+actor processes. ``swscale-views`` keeps the pipeline's swscale call and only drops a redundant
+copy, so its pixels are byte-identical. ``opencv-linear`` and ``opencv-area`` call OpenCV's resize
+instead: much faster on aarch64 (NEON), but the pixels differ slightly from swscale's, so the
+pipeline's sha256 comparison against its independent oracle fails by design and these two modes
+cannot be used for acceptance measurements. Without the switch the pipeline's ``SharedResizer``
+stays in place.
 """
 from __future__ import annotations
 
@@ -82,6 +90,7 @@ ENV_VIDEO_FUSED_POOL = "UDFJIT_VIDEO_FUSED_POOL"
 ENV_VIDEO_PLAN = "UDFJIT_VIDEO_PLAN"
 ENV_VIDEO_FUSED_PARTITIONS = "UDFJIT_VIDEO_FUSED_PARTITIONS"
 ENV_VIDEO_WORKER_STARTUP = "UDFJIT_VIDEO_WORKER_STARTUP"
+ENV_VIDEO_RESIZE = "UDFJIT_VIDEO_RESIZE"
 MODE_VARIABLE = "UDFJIT_MODE"
 TARGET_MODULE = "runner.ad_video_gop_dataloader"
 WINDOW_FUNCTION = "_run_window"
@@ -91,6 +100,10 @@ PLAN_PIPELINE = "pipeline"
 PLAN_GROUP_FIRST = "group-first"
 TRIM_LANCE_NAMESPACE = "lance-namespace"
 STARTUP_TRIMS = {TRIM_LANCE_NAMESPACE}
+RESIZE_SWSCALE_VIEWS = "swscale-views"
+RESIZE_OPENCV_LINEAR = "opencv-linear"
+RESIZE_OPENCV_AREA = "opencv-area"
+RESIZE_MODES = {RESIZE_SWSCALE_VIEWS, RESIZE_OPENCV_LINEAR, RESIZE_OPENCV_AREA}
 # The generated REST client that ``import lance`` loads through ``lance_namespace`` although the
 # dataloader only opens datasets by path; it is about 0.47 s of every worker's first call.
 LANCE_REST_CLIENT = "lance_namespace_urllib3_client"
@@ -163,11 +176,15 @@ _stats: dict[str, Any] = {
     "startup_trim_unknown": 0,
     "startup_import_lance_failed": 0,
     "startup_import_lance_s": 0.0,
+    "resize_value_unknown": 0,
+    "resize_replaced": 0,
+    "resize_fallback": 0,
 }
 _fallback_reasons: dict[str, int] = {}
 _pipeline_reason: str | None = None
 _pipeline_checked = False
 _startup_done = False
+_resize_done = False
 
 
 def _enabled(name: str) -> bool:
@@ -330,6 +347,114 @@ def _worker_startup() -> None:
     _add_time("startup_import_lance_s", time.perf_counter() - t0)
 
 
+# ------------------------------------------------------------------ resize
+
+
+def resize_mode() -> str:
+    """The resize mode asked for; ``""`` is the pipeline's own resizer, unknown values count as such."""
+
+    value = os.environ.get(ENV_VIDEO_RESIZE, "").strip().lower()
+    if value in RESIZE_MODES:
+        return value
+    if value:
+        _count("resize_value_unknown")
+    return ""
+
+
+class _SwscaleViews:
+    """The pipeline's own swscale call, returning a read-only view of the output plane.
+
+    Same ``VideoReformatter.reformat`` arguments as ``SharedResizer`` (``runner.ad_video_common``),
+    so the pixels are byte-identical; only the extra ``numpy`` copy the pipeline makes before the
+    result is written into the batch tensor is left out.
+    """
+
+    def __init__(self, pixel_format: str) -> None:
+        self.pixel_format = pixel_format
+        self._reformatter = None
+
+    def __call__(self, arr: Any, width: int, height: int) -> Any:
+        import av
+        import numpy as np
+        from runner.ad_video_common import RESIZE_INTERPOLATION, pixel_spec, resize_pixels
+
+        spec = pixel_spec(self.pixel_format)
+        a = np.ascontiguousarray(arr, dtype=spec["dtype"])
+        if (a.shape[1], a.shape[0]) == (width, height):
+            return a.copy()
+        frame = av.VideoFrame.from_ndarray(a, format=self.pixel_format)
+        if self._reformatter is None:
+            self._reformatter = av.video.reformatter.VideoReformatter()
+        out = self._reformatter.reformat(frame, width=width, height=height, format=self.pixel_format,
+                                         interpolation=RESIZE_INTERPOLATION, threads=1)
+        plane = out.planes[0]
+        itemsize = np.dtype(spec["dtype"]).itemsize
+        count = height * width * spec["bytes_per_pixel"]
+        if len(plane) != count:   # padded rows: the plane is not the packed frame
+            return resize_pixels(a, width, height, self.pixel_format)
+        return np.frombuffer(plane, dtype=spec["dtype"], count=count // itemsize).reshape(height, width, *spec["pixel_shape"])
+
+
+class _OpenCVResize:
+    """OpenCV's resize (NEON on aarch64) in place of swscale; the pixels differ slightly."""
+
+    INTERPOLATIONS = {RESIZE_OPENCV_LINEAR: "INTER_LINEAR", RESIZE_OPENCV_AREA: "INTER_AREA"}
+
+    def __init__(self, pixel_format: str, mode: str) -> None:
+        import cv2
+
+        self.cv2, self.pixel_format = cv2, pixel_format
+        self.interpolation = getattr(cv2, self.INTERPOLATIONS[mode])
+
+    def __call__(self, arr: Any, width: int, height: int) -> Any:
+        import numpy as np
+        from runner.ad_video_common import pixel_spec, resize_pixels
+
+        spec = pixel_spec(self.pixel_format)
+        dtype = np.dtype(spec["dtype"])
+        source = np.asarray(arr)
+        a = np.ascontiguousarray(source, dtype=dtype)
+        if (a.shape[1], a.shape[0]) == (width, height):
+            return a.copy()
+        if source.ndim != 3 or source.shape[2] > 4 or source.dtype != dtype:
+            return resize_pixels(a, width, height, self.pixel_format)   # a layout OpenCV does not take
+        return self.cv2.resize(a, (int(width), int(height)), interpolation=self.interpolation) \
+            .reshape(height, width, *spec["pixel_shape"])
+
+
+def build_resizer(mode: str, pixel_format: Any) -> Any:
+    """The resizer object for ``mode``; raises when the mode needs something the process lacks."""
+
+    if mode == RESIZE_SWSCALE_VIEWS:
+        return _SwscaleViews(pixel_format)
+    return _OpenCVResize(pixel_format, mode)
+
+
+def _apply_resize(assemble: Any) -> None:
+    """Once per fused actor process: swap the resizer of the bound ``TensorAssembler`` instance.
+
+    ``assemble_resized`` (``runner.ad_video_gop_dataloader``) calls ``self.resizer`` of the
+    pipeline's ``TensorAssembler`` for every target frame, so replacing that attribute in the
+    actor changes the resize and nothing else. Without ``UDFJIT_VIDEO_RESIZE`` the pipeline's
+    ``SharedResizer`` stays in place.
+    """
+
+    global _resize_done
+    if _resize_done:
+        return
+    _resize_done = True
+    mode = resize_mode()
+    if not mode:
+        return
+    try:
+        instance = assemble._daft_get_instance()
+        resizer = build_resizer(mode, getattr(instance, "pixel_format", "rgb24"))
+        instance.resizer = resizer
+        _count("resize_replaced")
+    except Exception:
+        _count("resize_fallback")
+
+
 def video_window_requested() -> bool:
     """``True`` when either switch asks for the hook."""
 
@@ -362,12 +487,12 @@ def snapshot() -> dict[str, Any]:
 def reset_for_testing() -> None:
     """Forget the counters, the cached pipeline check and the per-process startup mark."""
 
-    global _pipeline_reason, _pipeline_checked, _startup_done
+    global _pipeline_reason, _pipeline_checked, _startup_done, _resize_done
     with _lock:
         for key, value in _stats.items():
             _stats[key] = 0.0 if key.endswith("_s") else 0
         _fallback_reasons.clear()
-        _pipeline_reason, _pipeline_checked, _startup_done = None, False, False
+        _pipeline_reason, _pipeline_checked, _startup_done, _resize_done = None, False, False, False
 
 
 def _record() -> None:
@@ -533,6 +658,7 @@ def make_fused_udf(module: ModuleType, cfg: Any, decode: Any, assemble: Any, *, 
         @daft.method.batch(return_dtype=assemble_func.return_dtype, batch_size=assemble_func.batch_size)
         def __call__(self, plans):
             _worker_startup()
+            _apply_resize(assemble)
             decode_call, assemble_call = batch_method(decode), batch_method(assemble)
             if decode_call is None or assemble_call is None:
                 raise TypeError("decode or assemble is not a Daft batch method")

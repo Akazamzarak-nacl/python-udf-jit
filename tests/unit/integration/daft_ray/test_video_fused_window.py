@@ -36,6 +36,7 @@ from python_udf_jit.integration.daft_ray.video_fused_window import (
     ENV_VIDEO_FUSED_PARTITIONS,
     ENV_VIDEO_FUSED_POOL,
     ENV_VIDEO_PLAN,
+    ENV_VIDEO_RESIZE,
     ENV_VIDEO_WORKER_STARTUP,
     LANCE_REST_CLIENT,
     MODE_VARIABLE,
@@ -43,20 +44,28 @@ from python_udf_jit.integration.daft_ray.video_fused_window import (
     PLAN_GROUP_FIRST,
     PLAN_PIPELINE,
     POOL_TASKS,
+    RESIZE_OPENCV_AREA,
+    RESIZE_OPENCV_LINEAR,
+    RESIZE_SWSCALE_VIEWS,
     TARGET_MODULE,
     _Column,
     _b2_batch_rows,
     _NotLoaded,
+    _OpenCVResize,
+    _SwscaleViews,
     _TrimFinder,
     _TrimmedModule,
+    _apply_resize,
     _worker_startup,
     batch_method,
+    build_resizer,
     collect_window,
     fused_partitions,
     fused_pool,
     make_fused_udf,
     install_video_window,
     install_trim,
+    resize_mode,
     uninstall_video_window,
     video_plan,
     worker_startup_trims,
@@ -834,11 +843,13 @@ class _WorkerStartup(unittest.TestCase):
 
     def test_startup_runs_once_per_process_and_counts_the_trim(self) -> None:
         lance_available = importlib.util.find_spec("lance") is not None
+        already_imported = LANCE_REST_CLIENT in sys.modules   # an earlier test may have imported lance
         with _env(**{MODE_VARIABLE: "auto", ENV_VIDEO_WORKER_STARTUP: TRIM_LANCE_NAMESPACE}):
             _worker_startup()
             _worker_startup()
         counts = video.snapshot()
-        self.assertEqual((counts["startup_trim_installed"], counts["startup_trim_too_late"], counts["startup_trim_failed"]), (1, 0, 0))
+        self.assertEqual((counts["startup_trim_installed"], counts["startup_trim_too_late"], counts["startup_trim_failed"]),
+                         (0, 1, 0) if already_imported else (1, 0, 0))
         self.assertEqual(counts["startup_import_lance_failed"], 0 if lance_available else 1)
         self.assertEqual(counts["startup_import_lance_s"] > 0, lance_available)
 
@@ -856,6 +867,96 @@ class _WorkerStartup(unittest.TestCase):
             with _env(**{MODE_VARIABLE: "auto", ENV_VIDEO_WORKER_STARTUP: TRIM_LANCE_NAMESPACE}):
                 _worker_startup()
         self.assertEqual(video.snapshot()["startup_trim_too_late"], 1)
+
+
+@unittest.skipUnless(np is not None, "numpy is required")
+class _Resize(unittest.TestCase):
+    """The resize modes swap only the resizer attribute of the bound assembler."""
+
+    def setUp(self) -> None:
+        video.reset_for_testing()
+        common = ModuleType("runner.ad_video_common")
+        common.RESIZE_INTERPOLATION = "BILINEAR"
+        common.pixel_spec = lambda fmt: {"dtype": "uint8", "pixel_shape": (3,), "bytes_per_pixel": 3}
+        common.resize_pixels = lambda a, w, h, fmt="rgb24": np.full((h, w, 3), 7, dtype=np.uint8)
+        cv2 = ModuleType("cv2")
+        cv2.INTER_LINEAR, cv2.INTER_AREA = 1, 2
+        cv2.resize = mock.Mock(side_effect=lambda a, dsize, interpolation: np.full((dsize[1], dsize[0], 3), interpolation, dtype=np.uint8))
+        patcher = mock.patch.dict("sys.modules", {"runner.ad_video_common": common, "cv2": cv2})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.cv2 = cv2
+        self.common = common
+
+    def tearDown(self) -> None:
+        video.reset_for_testing()
+
+    def _assembler(self) -> SimpleNamespace:
+        instance = SimpleNamespace(pixel_format="rgb24", resizer="pipeline")
+        return SimpleNamespace(_daft_get_instance=lambda: instance, instance=instance)
+
+    def test_setting(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(ENV_VIDEO_RESIZE, None)
+            self.assertEqual(resize_mode(), "")
+        with _env(**{ENV_VIDEO_RESIZE: "OpenCV-Linear"}):
+            self.assertEqual(resize_mode(), RESIZE_OPENCV_LINEAR)
+        with _env(**{ENV_VIDEO_RESIZE: "nearest"}):
+            self.assertEqual(resize_mode(), "")
+        self.assertEqual(video.snapshot()["resize_value_unknown"], 1)
+
+    def test_opencv_modes_pass_the_interpolation_and_reshape(self) -> None:
+        src = np.zeros((900, 1600, 3), dtype=np.uint8)
+        for mode in (RESIZE_OPENCV_LINEAR, RESIZE_OPENCV_AREA):
+            out = build_resizer(mode, "rgb24")(src, 1280, 704)
+            self.assertEqual(out.shape, (704, 1280, 3))
+            self.assertEqual(int(out[0, 0, 0]), self.cv2.INTER_LINEAR if mode == RESIZE_OPENCV_LINEAR else self.cv2.INTER_AREA)
+        same = build_resizer(RESIZE_OPENCV_LINEAR, "rgb24")(src, 1600, 900)
+        self.assertEqual(same.shape, (900, 1600, 3))
+        self.assertEqual(self.cv2.resize.call_count, 2)
+        odd = build_resizer(RESIZE_OPENCV_LINEAR, "rgb24")(np.zeros((4, 4, 3), dtype=np.float32), 2, 2)   # unsupported dtype
+        self.assertEqual(int(odd[0, 0, 0]), 7)   # the pipeline's own function
+
+    def test_swscale_views_reuses_the_pipeline_call_and_views_the_plane(self) -> None:
+        calls = []
+        frame = SimpleNamespace()
+        plane = bytes(range(256)) * 2 + bytes(3840 * 704 - 512)
+        out = SimpleNamespace(planes=[plane])
+        reformatter = SimpleNamespace(reformat=lambda f, **kw: (calls.append(kw), out)[1])
+        av = ModuleType("av")
+        av.video = ModuleType("av.video")
+        av.video.reformatter = ModuleType("av.video.reformatter")
+        av.video.reformatter.VideoReformatter = lambda: reformatter
+        av.VideoFrame = SimpleNamespace(from_ndarray=lambda a, format: frame)
+        src = np.zeros((900, 1600, 3), dtype=np.uint8)
+        with mock.patch.dict("sys.modules", {"av": av, "av.video": av.video, "av.video.reformatter": av.video.reformatter}):
+            view = build_resizer(RESIZE_SWSCALE_VIEWS, "rgb24")(src, 1280, 704)
+            padded = build_resizer(RESIZE_SWSCALE_VIEWS, "rgb24")(src, 640, 352)
+        self.assertEqual(calls[0], {"width": 1280, "height": 704, "format": "rgb24", "interpolation": "BILINEAR", "threads": 1})
+        self.assertEqual(view.shape, (704, 1280, 3))
+        self.assertFalse(view.flags.writeable)
+        self.assertEqual(view[0, 0, 1], 1)   # the plane's bytes, without a copy
+        self.assertEqual(int(padded[0, 0, 0]), 7)   # a plane of another size takes the pipeline's function
+
+    def test_apply_resize_swaps_the_resizer_once_per_process(self) -> None:
+        assemble = self._assembler()
+        with _env(**{ENV_VIDEO_RESIZE: RESIZE_OPENCV_LINEAR}):
+            _apply_resize(assemble)
+            _apply_resize(assemble)
+        self.assertIsInstance(assemble.instance.resizer, _OpenCVResize)
+        self.assertEqual(assemble.instance.resizer.pixel_format, "rgb24")
+        self.assertEqual((video.snapshot()["resize_replaced"], video.snapshot()["resize_fallback"]), (1, 0))
+
+    def test_apply_resize_without_the_switch_keeps_the_pipeline_resizer(self) -> None:
+        assemble = self._assembler()
+        _apply_resize(assemble)
+        self.assertEqual(assemble.instance.resizer, "pipeline")
+        self.assertEqual((video.snapshot()["resize_replaced"], video.snapshot()["resize_fallback"]), (0, 0))
+
+    def test_apply_resize_counts_a_missing_seam(self) -> None:
+        with _env(**{ENV_VIDEO_RESIZE: RESIZE_OPENCV_LINEAR}):
+            _apply_resize(SimpleNamespace())
+        self.assertEqual(video.snapshot()["resize_fallback"], 1)
 
 
 if __name__ == "__main__":
