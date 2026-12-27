@@ -1,0 +1,637 @@
+"""Fuse the decode and tensor-assembly UDFs of the ADS video dataloader into one actor pool.
+
+The ADS video dataloader (``runner.ad_video_gop_dataloader``) runs its timed window as two
+``daft.cls`` UDFs in sequence. The decode UDF (one row per batch for the engine route, one row
+per batch and stream for the PyAV routes) returns the packed pixels of every target frame as an
+Arrow binary column; Daft then shuffles those rows with ``list_agg`` into one row per batch and
+hands them to ``TensorAssembler``, which resizes each frame, fills the batch tensor and returns
+it as one binary blob. Each UDF has its own pool of ``max_concurrency`` Ray actors, and the
+pipeline creates both pools anew for every query window, so a window pays two process startups
+one after the other: the second pool cannot start before the first stage has produced rows. In
+the acceptance baseline of BM-AD-05 the decode stage ends at second 25 while the last assembly
+actor finishes starting at second 70.8, although the assembly work of the whole window is a few
+seconds of CPU time per 168 actors. The pixels also travel through the Ray object store twice.
+
+With ``UDFJIT_VIDEO_FUSE_DECODE_TENSOR=1`` the environment bootstrap replaces
+``_run_window`` of the pipeline module in memory. The replaced window builds the same join and
+read plan with the pipeline's own functions, groups each batch with all of its stream groups
+into one row, and runs one ``daft.cls`` UDF on it. Inside that UDF the pipeline's own decode
+``Func`` and ``TensorAssembler`` ``Func`` run back to back through Daft's eager batch binding,
+so the per-frame pixels never leave the process: the decode method reads the same ranges and
+decodes the same GOPs as before, and the assembly method receives exactly the list of decode
+outputs it would have received after ``list_agg``. The actor pool is the decode UDF's pool, built
+with the pipeline's own ``daft.cls`` options, so the window pays one process startup instead of
+two. The returned table has the columns the pipeline's window runner produces, so the driver
+keeps computing hashes, statistics and the read plan the same way.
+
+The driver side of the original window calls ``combine_chunks`` on the returned tensor column,
+which copies every tensor of the window once more (28.8 GB for the 592-batch window measured on
+the reference machine). The replaced window reads the Arrow chunks one by one and takes the
+read-only views where they are; the rows keep their order and the views keep their values. With
+``UDFJIT_VIDEO_COLLECT_VIEWS=1`` the same chunk-wise collection can be had for the original
+two-pool plan as well, for pipelines that want only that part.
+
+Both switches follow ``UDFJIT_MODE`` and only take effect in ``auto`` mode. A window that the
+fusion does not cover keeps the pipeline's own ``_run_window`` without any change: a runner other
+than Ray, a window without ``worker_tensor_size``, a route other than ``b2`` and ``e``, a pipeline
+module whose functions no longer match the recorded fingerprints, a Daft whose eager binding seam
+has changed, or any exception raised while building or running the replaced window. The reason is
+counted. No file of the pipeline repository is modified.
+
+When ``UDFJIT_COLUMNAR_DIAGNOSTIC_DIR`` is set, the driver writes its window counters and every
+fused actor writes its call counters to ``video-fused-<pid>.json`` in that directory. With the
+pipeline's own ``VOLC_ADS_UDF_TRACE=1`` the fused UDF also appends its call end to the pipeline's
+UDF trace under the stage name ``udfjit_fused``, so the window record of the pipeline shows the
+fused stage next to the stages it replaces.
+
+``UDFJIT_VIDEO_FUSED_POOL`` selects how the fused UDF runs: ``actors`` (the default) keeps an
+actor pool built with the pipeline's own ``daft.cls`` options; ``tasks`` runs the UDF inside the
+Ray tasks that process the partitions, without an actor pool, with ``udf_concurrency``
+partitions.
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from collections import defaultdict
+from types import ModuleType
+from typing import Any
+
+ENV_VIDEO_FUSE = "UDFJIT_VIDEO_FUSE_DECODE_TENSOR"
+ENV_VIDEO_COLLECT_VIEWS = "UDFJIT_VIDEO_COLLECT_VIEWS"
+ENV_VIDEO_FUSED_POOL = "UDFJIT_VIDEO_FUSED_POOL"
+MODE_VARIABLE = "UDFJIT_MODE"
+TARGET_MODULE = "runner.ad_video_gop_dataloader"
+WINDOW_FUNCTION = "_run_window"
+POOL_ACTORS = "actors"
+POOL_TASKS = "tasks"
+TRACE_STAGE = "udfjit_fused"
+DIAGNOSTIC_PREFIX = "video-fused-"
+# The columns each decode UDF reads, in the order its batch method takes them.
+DECODER_INPUTS = {"b2": ("group_stream", "targets", "ranges", "gops"), "e": ("targets",)}
+# Pipeline functions whose structure the replaced window relies on: the plans it rebuilds, the
+# factories whose batch methods it calls eagerly and the driver extraction it repeats.
+DEPENDS_ON = (
+    "_b2_query",
+    "_e_query",
+    "_make_b2",
+    "_make_e",
+    "_make_tensor_stage",
+    "_run_worker_tensor_window",
+    "_cls_kwargs",
+    "_binary_views",
+    "_struct_columns",
+)
+_HOOK_FLAG = "_udfjit_video_fused_window"
+_ORIGINAL_RUN_WINDOW = "_udfjit_original_run_window"
+DAFT_VERSION = "0.7.2"
+
+# Fingerprints of the pipeline functions at commit ``04fd61e`` of ``volc_operator_sim``
+# (branch ``master``), rendered with the canonical AST form of
+# ``compatibility.callable_fingerprint`` (see ``fingerprint_report``).
+PIPELINE_FINGERPRINTS: dict[str, str] = {
+    "_b2_query": "0c156e548c62bb399fac07d8615b197e3e64da2f73757f6dc759ff4301861a69",
+    "_e_query": "0a57e1cac4a290455bf176943b055cc9797a13ec839280676b9065d98896214a",
+    "_make_b2": "a5b0433542025bca9fb2231394a7c550e621ab1e5645783b7051ee051b3f4d79",
+    "_make_e": "df507aafe733ad26a102f0b97190c266f60bd53a52e1aebe0a963306a772298b",
+    "_make_tensor_stage": "6dc0e2f5d927e950a70bda65a493f37a02722e3cab8ffc7bd874892defaf5a02",
+    "_run_worker_tensor_window": "14f63d8f898894f2d2c6db829e11937cf7292ef210dc2d9ca043b159896c4c25",
+    "_cls_kwargs": "6dc7a63bf449602eb416468da789721f9ca4d1d4faa3ec163f67c655d7b135b7",
+    "_binary_views": "ceb5524d1b431278e25f09060b28f5bd9a31598fcbb37db3a27c5eac6f0e68b8",
+    "_struct_columns": "c1140203fa62534c1f8a1226314703ce2a602cf032144732f7da46f66da76dfb",
+}
+# Daft 0.7.2: the eager binding seam of ``daft.udf.udf_v2`` that the fused UDF calls through.
+DAFT_SEAM: dict[str, str] = {
+    "version": DAFT_VERSION,
+    "func_call": "f280760d440f1c5139ca7201b4bb505ec61aa831684f71279539f9c0c1b4f71e",
+    "cls_get_instance": "00db0cedcb43c7ef46b5d25d5e28a433779a473e2b0e73adb71f6199eacc372b",
+    "cls_bind_method": "c8cc1913c8bcd5bed584dbb385811005469374120d1dd45823272262e60c73ec",
+}
+
+_lock = threading.Lock()
+_stats: dict[str, Any] = {
+    "windows_fused": 0,
+    "windows_views_only": 0,
+    "windows_original": 0,
+    "batches_fused": 0,
+    "fused_calls": 0,
+    "fused_batches": 0,
+    "fallbacks": 0,
+    "fused_query_s": 0.0,
+    "collect_s": 0.0,
+    "fused_decode_s": 0.0,
+    "fused_assemble_s": 0.0,
+}
+_fallback_reasons: dict[str, int] = {}
+_pipeline_reason: str | None = None
+_pipeline_checked = False
+
+
+def _enabled(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def fuse_requested() -> bool:
+    """``True`` when the fusion switch is set and ``UDFJIT_MODE`` allows execution changes."""
+
+    return _enabled(ENV_VIDEO_FUSE) and os.environ.get(MODE_VARIABLE, "off") == "auto"
+
+
+def collect_views_requested() -> bool:
+    """``True`` when the chunk-wise collection switch is set and ``UDFJIT_MODE`` allows it."""
+
+    return _enabled(ENV_VIDEO_COLLECT_VIEWS) and os.environ.get(MODE_VARIABLE, "off") == "auto"
+
+
+def fused_pool() -> str:
+    """``actors`` (the default) or ``tasks``; anything else selects the default."""
+
+    value = os.environ.get(ENV_VIDEO_FUSED_POOL, "").strip().lower()
+    return value if value in {POOL_ACTORS, POOL_TASKS} else POOL_ACTORS
+
+
+def video_window_requested() -> bool:
+    """``True`` when either switch asks for the hook."""
+
+    return fuse_requested() or collect_views_requested()
+
+
+def _count(name: str, amount: int = 1) -> None:
+    with _lock:
+        _stats[name] = _stats.get(name, 0) + amount
+
+
+def _add_time(name: str, seconds: float) -> None:
+    with _lock:
+        _stats[name] = _stats.get(name, 0.0) + seconds
+
+
+def _fallback(reason: str) -> None:
+    with _lock:
+        _stats["fallbacks"] += 1
+        _fallback_reasons[reason] = _fallback_reasons.get(reason, 0) + 1
+
+
+def snapshot() -> dict[str, Any]:
+    """The window counters of this process."""
+
+    with _lock:
+        return {**_stats, "fallback_reasons": dict(_fallback_reasons), "pid": os.getpid()}
+
+
+def reset_for_testing() -> None:
+    """Forget the counters and the cached pipeline check."""
+
+    global _pipeline_reason, _pipeline_checked
+    with _lock:
+        for key, value in _stats.items():
+            _stats[key] = 0.0 if key.endswith("_s") else 0
+        _fallback_reasons.clear()
+        _pipeline_reason, _pipeline_checked = None, False
+
+
+def _record() -> None:
+    directory = os.environ.get("UDFJIT_COLUMNAR_DIAGNOSTIC_DIR", "").strip()
+    if not directory:
+        return
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with open(os.path.join(directory, f"{DIAGNOSTIC_PREFIX}{os.getpid()}.json"), "w") as handle:
+            json.dump(snapshot(), handle)
+    except OSError:
+        # Diagnostics never interfere with the pipeline; the failure shows up in the counters.
+        pass
+
+
+# ------------------------------------------------------------------ guards
+
+
+def pipeline_fingerprints(module: ModuleType) -> dict[str, str | None]:
+    """The canonical AST fingerprint of every pipeline function the replaced window relies on."""
+
+    from python_udf_jit.integration.daft_ray.compatibility import callable_fingerprint
+
+    out: dict[str, str | None] = {}
+    for name in DEPENDS_ON:
+        target = getattr(module, name, None)
+        try:
+            out[name] = callable_fingerprint(target) if callable(target) else None
+        except Exception:
+            out[name] = None
+    return out
+
+
+def pipeline_source_matches(module: ModuleType, expected: dict[str, str]) -> str | None:
+    """``None`` when every dependency matches ``expected``; else the first mismatching name."""
+
+    actual = pipeline_fingerprints(module)
+    for name in DEPENDS_ON:
+        if actual.get(name) is None or actual.get(name) != expected.get(name):
+            return name
+    return None
+
+
+def daft_fingerprints(daft_module: Any) -> dict[str, str | None]:
+    """The version and the fingerprints of the Daft functions the eager binding goes through."""
+
+    from python_udf_jit.integration.daft_ray.compatibility import callable_fingerprint
+
+    out: dict[str, str | None] = {"version": str(getattr(daft_module, "__version__", ""))}
+    try:
+        from daft.udf.udf_v2 import ClsBase, Func
+    except Exception:
+        return out
+    for name, target in (
+        ("func_call", Func.__call__),
+        ("cls_get_instance", ClsBase._daft_get_instance),
+        ("cls_bind_method", ClsBase._daft_bind_method),
+    ):
+        try:
+            out[name] = callable_fingerprint(target)
+        except Exception:
+            out[name] = None
+    return out
+
+
+def daft_seam_matches(daft_module: Any, expected: dict[str, str]) -> str | None:
+    """``None`` when Daft carries the eager binding seam the fusion uses; else the reason.
+
+    The fused UDF calls the pipeline's batch methods through ``Func.__call__`` without
+    Expression arguments, which binds the method to the local instance of the class
+    (``ClsBase._daft_get_instance`` and ``ClsBase._daft_bind_method`` in Daft 0.7.2).
+    """
+
+    actual = daft_fingerprints(daft_module)
+    if actual.get("version") != expected.get("version"):
+        return "daft_version_mismatch"
+    for name in ("func_call", "cls_get_instance", "cls_bind_method"):
+        if actual.get(name) is None or actual.get(name) != expected.get(name):
+            return f"daft_{name}_mismatch"
+    return None
+
+
+def fingerprint_report(module: ModuleType, daft_module: Any) -> dict[str, dict[str, str | None]]:
+    """The fingerprints of a pipeline module and Daft, for recording a new verified pair."""
+
+    return {"pipeline": pipeline_fingerprints(module), "daft": daft_fingerprints(daft_module)}
+
+
+def _pipeline_check(module: ModuleType, expected: dict[str, str]) -> str | None:
+    """The fingerprint verdict for the pipeline module, computed once per process."""
+
+    global _pipeline_reason, _pipeline_checked
+    with _lock:
+        if _pipeline_checked:
+            return _pipeline_reason
+    reason = pipeline_source_matches(module, expected)
+    with _lock:
+        _pipeline_reason, _pipeline_checked = reason, True
+    return reason
+
+
+def _seam_reason() -> str | None:
+    """The Daft seam verdict; a Daft that cannot be imported is a reason to keep the original."""
+
+    try:
+        import daft
+    except Exception as error:
+        return f"daft_import_failed_{type(error).__name__}"
+    return daft_seam_matches(daft, DAFT_SEAM)
+
+
+# ------------------------------------------------------------------ fused UDF
+
+
+class _Column:
+    """What a Daft batch method reads from an input: ``to_pylist``."""
+
+    __slots__ = ("values",)
+
+    def __init__(self, values: list[Any]) -> None:
+        self.values = values
+
+    def to_pylist(self) -> list[Any]:
+        return list(self.values)
+
+
+def batch_method(wrapper: Any) -> Any:
+    """The ``Func`` behind ``wrapper.__call__``; ``None`` when it is not a batch method."""
+
+    try:
+        func = wrapper.__getattr__("__call__")
+    except Exception:
+        return None
+    if not getattr(func, "is_batch", False) or getattr(func, "is_async", False) or getattr(func, "is_generator", False):
+        return None
+    if not callable(getattr(func, "_method", None)) or getattr(func, "return_dtype", None) is None:
+        return None
+    return func
+
+
+def make_fused_udf(module: ModuleType, cfg: Any, decode: Any, assemble: Any, *, role: str, pool: str = POOL_ACTORS):
+    """One ``daft.cls`` UDF that runs ``decode`` then ``assemble`` in the same process.
+
+    ``decode`` and ``assemble`` are the ``daft.cls`` instances the pipeline builds for the
+    route (``_make_b2``/``_make_e`` and ``_make_tensor_stage``). The fused UDF receives one
+    row per batch whose ``plans`` column lists the decode rows of that batch; it calls the
+    decode batch method on consecutive slices of at most the decode ``batch_size`` rows and
+    hands the decode outputs of the whole batch to the assembly batch method, as ``list_agg``
+    would have. Every call is the pipeline's own code.
+    """
+
+    import daft
+
+    fields = DECODER_INPUTS[role]
+    decode_func, assemble_func = batch_method(decode), batch_method(assemble)
+    if decode_func is None or assemble_func is None:
+        raise TypeError("decode or assemble is not a Daft batch method")
+    per_batch = int(getattr(decode_func, "batch_size", None) or 0) or len(fields)
+    options: dict[str, Any] = {"use_process": False} if pool == POOL_TASKS else dict(module._cls_kwargs(cfg))
+
+    @daft.cls(**options)
+    class FusedDecodeTensor:
+        @daft.method.batch(return_dtype=assemble_func.return_dtype, batch_size=assemble_func.batch_size)
+        def __call__(self, plans):
+            decode_call, assemble_call = batch_method(decode), batch_method(assemble)
+            if decode_call is None or assemble_call is None:
+                raise TypeError("decode or assemble is not a Daft batch method")
+            result = []
+            decode_s = assemble_s = 0.0
+            for batch in plans.to_pylist():
+                decoded = []
+                for start in range(0, len(batch), per_batch):
+                    part = batch[start:start + per_batch]
+                    columns = [_Column([row[name] for row in part]) for name in fields]
+                    t0 = time.perf_counter()
+                    decoded.extend(decode_call(*columns))
+                    decode_s += time.perf_counter() - t0
+                t0 = time.perf_counter()
+                result.extend(assemble_call(_Column([decoded])))
+                assemble_s += time.perf_counter() - t0
+            _count("fused_calls")
+            _count("fused_batches", len(result))
+            _add_time("fused_decode_s", decode_s)
+            _add_time("fused_assemble_s", assemble_s)
+            try:
+                from runner.ad_video_common import udf_trace
+
+                udf_trace(TRACE_STAGE, "call_end", len(result))
+            except Exception:
+                pass
+            _record()
+            return result
+
+    return FusedDecodeTensor()
+
+
+# ------------------------------------------------------------------ plans
+
+
+def fused_b2_batches(module: ModuleType, frames_uri: Any, requests: list, cfg: Any):
+    """The B2 join and read plan of the pipeline (``_b2_query``), grouped to one row per batch.
+
+    Every group of a batch carries its stream, targets, ranges and GOPs in one struct, so the
+    fused UDF can decode the groups of the batch one after the other in the same process.
+    """
+
+    import daft.functions as F
+    from daft import col
+
+    joined = module._stage("ad_video_frame_lookup_join", module._resolved_df)(frames_uri, requests)
+    gops, ranges = module._stage("ad_video_gop_deduplicate", module._gop_plan)(joined)
+    target_groups = joined.with_column("group_stream", F.coalesce(col("resolved_stream_id"), col("target_stream_id"))) \
+        .groupby("batch_id", "group_stream").agg(module._target_struct().list_agg().alias("targets"))
+    range_groups = ranges.groupby("batch_id", col("stream_id").alias("group_stream")).agg(
+        F.to_struct(col("run_id"), col("read_start"), col("read_end"), col("n_gops")).list_agg().alias("ranges"))
+    gop_groups = gops.groupby("batch_id", col("stream_id").alias("group_stream")).agg(
+        F.to_struct(col("gop_id"), col("gop_start_offset"), col("gop_end_offset")).list_agg().alias("gops"))
+    groups = target_groups.join(range_groups, on=["batch_id", "group_stream"], how="left") \
+        .join(gop_groups, on=["batch_id", "group_stream"], how="left")
+    if cfg.runner == "ray" and cfg.partitions > 1:
+        groups = groups.into_partitions(cfg.partitions)
+    return groups.groupby("batch_id").agg(
+        F.to_struct(*(col(name) for name in DECODER_INPUTS["b2"])).list_agg().alias("udfjit_plans"),
+        col("group_stream").list_agg().alias("group_streams"),
+        col("ranges").list_agg().alias("ranges_l"))
+
+
+def fused_e_batches(module: ModuleType, frames_uri: Any, requests: list, cfg: Any, media: Any):
+    """The engine route's join (``_e_query``): one row per batch, as the pipeline groups it."""
+
+    if media is None:
+        raise module.MediaEnginePreflightError("路径 E 需先通过 media_engine_preflight")
+    groups = module._stage("ad_video_frame_lookup_join", module._resolved_df)(frames_uri, requests) \
+        .groupby("batch_id").agg(module._target_struct().list_agg().alias("targets"))
+    if cfg.runner == "ray" and cfg.partitions > 1:
+        groups = groups.into_partitions(cfg.partitions)
+    return groups
+
+
+def _partitions_for_tasks(cfg: Any) -> int:
+    return max(int(cfg.partitions), int(cfg.udf_concurrency))
+
+
+def fused_table(module: ModuleType, path: str, frames_uri: Any, blob_uri: Any, requests: list, cfg: Any,
+                media: Any, pool: str) -> Any:
+    """Run the fused window and return its Arrow table (the ``t`` struct plus the batch key)."""
+
+    from daft import col
+
+    assemble = module._stage("ad_video_worker_tensor_assemble", module._make_tensor_stage)(cfg)
+    if path == "b2":
+        decode = module._stage("ad_video_pyav_b2_decode", module._make_b2)(cfg, blob_uri)
+        batches = fused_b2_batches(module, frames_uri, requests, cfg)
+        if pool == POOL_TASKS:
+            batches = batches.into_partitions(_partitions_for_tasks(cfg))
+        fused = make_fused_udf(module, cfg, decode, assemble, role="b2", pool=pool)
+        return batches.select(col("batch_id").alias("tensor_batch_id"), col("group_streams"), col("ranges_l"),
+                              fused(col("udfjit_plans")).alias("t")).to_arrow()
+    if path == "e":
+        decode = module._stage("ad_video_media_engine_decode", module._make_e)(cfg, media)
+        batches = fused_e_batches(module, frames_uri, requests, cfg, media)
+        if pool == POOL_TASKS:
+            batches = batches.into_partitions(_partitions_for_tasks(cfg))
+        fused = make_fused_udf(module, cfg, decode, assemble, role="e", pool=pool)
+        return batches.select(col("batch_id").alias("tensor_batch_id"), fused(col("targets")).alias("t")).to_arrow()
+    raise ValueError(f"route {path!r} has no fused plan")
+
+
+# ------------------------------------------------------------------ driver collection
+
+
+def collect_window(module: ModuleType, tbl: Any, cfg: Any, path: str) -> tuple[dict, list, dict, Any]:
+    """Read the window table chunk by chunk into tensors, metadata, statistics and read plan.
+
+    The same extraction as the pipeline's ``_run_worker_tensor_window`` after ``to_arrow``,
+    without ``combine_chunks``: every view points into the Arrow chunk that holds it, and the
+    rows keep their order.
+    """
+
+    import numpy as np
+    import pyarrow as pa
+
+    spec = module.pixel_spec(cfg.pixel_format)
+    px = spec["pixel_shape"]
+    views: list[Any] = []
+    shapes: list[Any] = []
+    layouts: list[Any] = []
+    valids: list[Any] = []
+    metas: list[Any] = []
+    stats_json: list[Any] = []
+    tensor_pids: set[int] = set()
+    for chunk in tbl.column("t").chunks:
+        cols = module._struct_columns(chunk)
+        views.extend(module._binary_views(cols["tensor"]))
+        shapes.extend(cols["tensor_shape"].to_pylist())
+        layouts.extend(cols["layout"].to_pylist())
+        valids.extend(cols["valid"].to_pylist())
+        metas.extend(cols["meta"].to_pylist())
+        stats_json.extend(cols["decode_stats"].to_pylist())
+        tensor_pids.update(x for x in cols["tensor_worker_pid"].to_pylist() if x is not None)
+    tensors: dict[str, dict[str, Any]] = {}
+    meta: list[dict[str, Any]] = []
+    stats: dict[str, Any] = defaultdict(int)
+    pids: set[int] = set()
+    envs: set[str] = set()
+    for i, bid in enumerate(tbl.column("tensor_batch_id").to_pylist()):
+        arr = np.frombuffer(views[i], dtype=spec["dtype"]).reshape(shapes[i])    # CPU 张量：Arrow 缓冲区上的只读视图
+        h, w = shapes[i][-2 - len(px)], shapes[i][-1 - len(px)]
+        m = metas[i]
+        hist = sorted({int(x["history_index"]) for x in m})
+        tensors[bid] = {"tensor": arr, "valid": np.asarray(valids[i], dtype=bool).reshape(arr.shape[:-2 - len(px)]),
+                        "flat": arr.reshape(-1, h, w, *px), "layout": layouts[i],
+                        "cameras": module.camera_order(x["camera_id"] for x in m), "history": hist}
+        meta.extend(m)
+        st = json.loads(stats_json[i])
+        pids.update(st.pop("worker_pids", []))
+        envs.update(st.pop("decoder_threads_env", []))
+        for k, v in st.items():
+            stats[k] += int(v)
+    stats = dict(stats)
+    stats["worker_pids"] = sorted(pids)
+    stats["tensor_worker_pids"] = sorted(tensor_pids)
+    if envs:
+        stats["decoder_threads_env"] = sorted(envs)
+    plan = None
+    if path == "b2":
+        bids = tbl.column("tensor_batch_id").to_pylist()
+        gs, rl = tbl.column("group_streams").to_pylist(), tbl.column("ranges_l").to_pylist()
+        plan = pa.table({"batch_id": [b for b, g_ in zip(bids, gs) for _ in g_],
+                         "group_stream": [s for g_ in gs for s in g_], "ranges": [r for r_ in rl for r in r_]})
+        stats["groups"] = plan.num_rows
+    return tensors, meta, stats, plan
+
+
+def worker_tensor_window_views(module: ModuleType, path: str, df: Any, nested: bool, cfg: Any) -> dict[str, Any]:
+    """The pipeline's two-pool worker-tensor window with the chunk-wise collection.
+
+    The plan is the one ``_run_worker_tensor_window`` builds: the decode output grouped per
+    batch with ``list_agg``, repartitioned, then assembled by the pipeline's ``TensorAssembler``.
+    """
+
+    from daft import col
+
+    key = col("out")["items"].get(0)["batch_id"] if nested else col("out")["item"]["batch_id"]
+    aggs = [col("out").list_agg().alias("outs")]
+    if path == "b2":
+        aggs += [col("group_stream").list_agg().alias("group_streams"), col("ranges").list_agg().alias("ranges_l")]
+    g = df.with_column("tensor_batch_id", key).groupby("tensor_batch_id").agg(*aggs)
+    if cfg.runner == "ray" and cfg.partitions > 1:
+        g = g.into_partitions(cfg.partitions)
+    keep = [col("tensor_batch_id")] + ([col("group_streams"), col("ranges_l")] if path == "b2" else [])
+    t0 = time.perf_counter()
+    tbl = g.select(*keep, module._stage("ad_video_worker_tensor_assemble", module._make_tensor_stage)(cfg)(col("outs")).alias("t")).to_arrow()
+    t1 = time.perf_counter()
+    tensors, meta, stats, plan = collect_window(module, tbl, cfg, path)
+    t2 = time.perf_counter()
+    return {"tensors": tensors, "meta": meta, "stats": stats, "_arrow": plan, "worker_tensor": True,
+            "phase_s": {"daft_query_incl_worker_postprocess_s": t1 - t0, "driver_arrow_view_s": t2 - t1}}
+
+
+# ------------------------------------------------------------------ dispatch
+
+
+def run_window_dispatch(module: ModuleType, path: str, frames_uri: Any, blob_uri: Any, requests: list, cfg: Any,
+                        media: Any, original: Any, expected: dict[str, str]) -> dict[str, Any]:
+    """Run one window: fused, chunk-wise collected, or the pipeline's own window."""
+
+    fuse, views = fuse_requested(), collect_views_requested()
+    if not fuse and not views:
+        _count("windows_original")
+        return original(path, frames_uri, blob_uri, requests, cfg, media)
+    reason = _pipeline_check(module, expected)
+    if reason is None and str(getattr(cfg, "runner", "")) != "ray":
+        reason = "runner_not_ray"
+    if reason is None and getattr(cfg, "worker_tensor_size", None) is None:
+        reason = "no_worker_tensor_size"
+    if reason is None and path not in DECODER_INPUTS:
+        reason = f"route_{path}_unsupported"
+    if reason is None and fuse:
+        reason = _seam_reason()
+    if reason is not None:
+        _fallback(reason)
+        _count("windows_original")
+        _record()
+        return original(path, frames_uri, blob_uri, requests, cfg, media)
+    try:
+        if fuse:
+            t0 = time.perf_counter()
+            tbl = fused_table(module, path, frames_uri, blob_uri, requests, cfg, media, fused_pool())
+            t1 = time.perf_counter()
+            tensors, meta, stats, plan = collect_window(module, tbl, cfg, path)
+            t2 = time.perf_counter()
+            _count("windows_fused")
+            _count("batches_fused", len(tensors))
+            _add_time("fused_query_s", t1 - t0)
+            _add_time("collect_s", t2 - t1)
+            _record()
+            return {"tensors": tensors, "meta": meta, "stats": stats, "_arrow": plan, "worker_tensor": True,
+                    "phase_s": {"daft_query_incl_worker_postprocess_s": t1 - t0, "driver_arrow_view_s": t2 - t1}}
+        query, nested = module._TENSOR_QUERIES[path]
+        df = query(frames_uri, blob_uri, requests, cfg, media) if path == "e" else query(frames_uri, blob_uri, requests, cfg)
+        win = worker_tensor_window_views(module, path, df, nested, cfg)
+        _count("windows_views_only")
+        _add_time("collect_s", win["phase_s"]["driver_arrow_view_s"])
+        _record()
+        return win
+    except Exception as error:
+        _fallback(f"exception_{type(error).__name__}")
+    _count("windows_original")
+    _record()
+    return original(path, frames_uri, blob_uri, requests, cfg, media)
+
+
+def install_video_window(module: ModuleType, expected: dict[str, str] | None = None) -> bool:
+    """Replace ``_run_window`` on ``module``; ``False`` when the pipeline module lacks it.
+
+    ``expected`` overrides the recorded pipeline fingerprints (tests); the default is the
+    fingerprint set of the pipeline commit the fusion was verified against.
+    """
+
+    original = getattr(module, WINDOW_FUNCTION, None)
+    if not callable(original):
+        return False
+    if getattr(module, _HOOK_FLAG, False):
+        return True
+    fingerprints = dict(expected) if expected is not None else PIPELINE_FINGERPRINTS
+
+    def run_window(path, frames_uri, blob_uri, requests, cfg, media=None):
+        return run_window_dispatch(module, path, frames_uri, blob_uri, requests, cfg, media, original, fingerprints)
+
+    setattr(run_window, _ORIGINAL_RUN_WINDOW, original)
+    setattr(module, _HOOK_FLAG, True)
+    module._run_window = run_window
+    return True
+
+
+def uninstall_video_window(module: ModuleType) -> bool:
+    """Put the pipeline's own ``_run_window`` back; ``False`` when the hook is absent."""
+
+    if not getattr(module, _HOOK_FLAG, False):
+        return False
+    module._run_window = getattr(module._run_window, _ORIGINAL_RUN_WINDOW)
+    delattr(module, _HOOK_FLAG)
+    reset_for_testing()
+    return True

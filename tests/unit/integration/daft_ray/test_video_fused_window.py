@@ -1,0 +1,636 @@
+"""Fused decode-and-tensor window for the ADS video dataloader, and its bootstrap hook.
+
+The tests use a stand-in for ``runner.ad_video_gop_dataloader`` and a stand-in for the
+``daft.cls`` decorators, and need neither Daft, Ray nor the pipeline repository. The
+chunk-wise collection test needs pyarrow and numpy and is skipped without them.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest import mock
+
+try:
+    import numpy as np
+    import pyarrow as pa
+except Exception:  # pragma: no cover - environment without pyarrow or numpy
+    np = None
+    pa = None
+
+from python_udf_jit.bootstrap import (
+    _POST_IMPORT_HOOKS,
+    bootstrap_from_environment,
+    install_video_window_hook,
+)
+from python_udf_jit.integration.daft_ray import video_fused_window as video
+from python_udf_jit.integration.daft_ray.video_fused_window import (
+    DEPENDS_ON,
+    ENV_VIDEO_COLLECT_VIEWS,
+    ENV_VIDEO_FUSE,
+    ENV_VIDEO_FUSED_POOL,
+    MODE_VARIABLE,
+    POOL_TASKS,
+    TARGET_MODULE,
+    _Column,
+    batch_method,
+    collect_window,
+    fused_pool,
+    make_fused_udf,
+    run_window_dispatch,
+    install_video_window,
+    uninstall_video_window,
+)
+
+
+def _env(**values: str) -> mock._patch_dict:
+    environment = {name: value for name, value in values.items()}
+    return mock.patch.dict(os.environ, environment, clear=False)
+
+
+class _Switches(unittest.TestCase):
+    def setUp(self) -> None:
+        video.reset_for_testing()
+
+    def tearDown(self) -> None:
+        video.reset_for_testing()
+
+    def test_switches_are_off_by_default(self) -> None:
+        with _env(**{MODE_VARIABLE: "auto"}), mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(ENV_VIDEO_FUSE, None)
+            os.environ.pop(ENV_VIDEO_COLLECT_VIEWS, None)
+            self.assertFalse(video.fuse_requested())
+            self.assertFalse(video.collect_views_requested())
+            self.assertFalse(video.video_window_requested())
+
+    def test_switches_only_take_effect_in_auto_mode(self) -> None:
+        for mode in ("off", "observe", "", "AUTO"):
+            with _env(**{MODE_VARIABLE: mode, ENV_VIDEO_FUSE: "1", ENV_VIDEO_COLLECT_VIEWS: "true"}):
+                self.assertFalse(video.fuse_requested(), mode)
+                self.assertFalse(video.collect_views_requested(), mode)
+        with _env(**{MODE_VARIABLE: "auto", ENV_VIDEO_FUSE: "1", ENV_VIDEO_COLLECT_VIEWS: "true"}):
+            self.assertTrue(video.fuse_requested())
+            self.assertTrue(video.collect_views_requested())
+            self.assertTrue(video.video_window_requested())
+
+    def test_pool_setting(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(ENV_VIDEO_FUSED_POOL, None)
+            self.assertEqual(fused_pool(), "actors")
+        with _env(**{ENV_VIDEO_FUSED_POOL: "tasks"}):
+            self.assertEqual(fused_pool(), POOL_TASKS)
+        with _env(**{ENV_VIDEO_FUSED_POOL: "anything"}):
+            self.assertEqual(fused_pool(), "actors")
+
+    def test_bootstrap_registers_hook_only_when_asked(self) -> None:
+        with _env(**{MODE_VARIABLE: "auto"}), mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(ENV_VIDEO_FUSE, None)
+            os.environ.pop(ENV_VIDEO_COLLECT_VIEWS, None)
+            hook = install_video_window_hook()
+            self.assertIsNone(hook)
+            self.assertNotIn(TARGET_MODULE, _POST_IMPORT_HOOKS)
+        with _env(**{MODE_VARIABLE: "auto", ENV_VIDEO_FUSE: "1"}):
+            hook = install_video_window_hook()
+            try:
+                self.assertIsNotNone(hook)
+                self.assertEqual(hook.module_name, TARGET_MODULE)
+            finally:
+                if hook is not None:
+                    hook.uninstall()
+        with _env(**{MODE_VARIABLE: "auto", ENV_VIDEO_COLLECT_VIEWS: "1"}):
+            hook = bootstrap_from_environment()
+            try:
+                self.assertIn(TARGET_MODULE, _POST_IMPORT_HOOKS)
+            finally:
+                for pending in list(_POST_IMPORT_HOOKS.values()):
+                    pending.uninstall()
+                if hook is not None:
+                    hook.uninstall()
+
+
+# ---------------------------------------------------------------------------- fakes
+
+
+class _FakeFunc:
+    """What ``batch_method`` reads from a Daft ``Func``, with a recording call."""
+
+    def __init__(self, name: str, body, batch_size: int) -> None:
+        self.name, self.body, self.batch_size = name, body, batch_size
+        self.is_batch, self.is_async, self.is_generator = True, False, False
+        self.return_dtype = SimpleNamespace(name=f"{name}_dtype")
+        self._method = body
+        self.calls: list[list[list]] = []
+
+    def __call__(self, *columns):
+        self.calls.append([column.to_pylist() for column in columns])
+        return self.body(*columns)
+
+
+class _FakeWrapper:
+    """A stand-in for the ``daft.cls`` instance the pipeline builds."""
+
+    def __init__(self, func: _FakeFunc) -> None:
+        self._func = func
+
+    def __getattr__(self, name: str):
+        if name == "__call__":
+            return self._func
+        raise AttributeError(name)
+
+
+def _decode_body(stream_id, targets, ranges, gops):
+    out = []
+    for sid, tl in zip(stream_id.to_pylist(), targets.to_pylist()):
+        out.append({"items": [{"slot": t["slot"]} for t in tl], "read_calls": 1, "worker_pid": 7})
+    return out
+
+
+def _assemble_body(outs):
+    decoded = outs.to_pylist()[0]
+    return [{"tensor": b"x" * len(decoded), "slots": [i["slot"] for o in decoded for i in o["items"]],
+             "decode_stats": json.dumps({"read_calls": sum(o["read_calls"] for o in decoded)})}]
+
+
+def _fake_daft(record: dict):
+    """A ``daft`` module whose ``cls`` and ``method.batch`` only record their options."""
+
+    class _Method:
+        @staticmethod
+        def batch(*, return_dtype=None, batch_size=None):
+            def mark(method):
+                method._daft_return_dtype, method._daft_batch_size = return_dtype, batch_size
+                return method
+            return mark
+
+    module = ModuleType("daft")
+    module.__version__ = "0.7.2"
+    module.method = _Method
+
+    def cls(**options):
+        record["options"] = dict(options)
+
+        def decorate(klass):
+            record["class"] = klass
+            return klass
+        return decorate
+
+    module.cls = cls
+    return module
+
+
+def _fake_b2_query(*args, **kwargs):
+    return "b2_query"
+
+
+def _fake_e_query(*args, **kwargs):
+    return "e_query"
+
+
+def _fake_make_b2(*args, **kwargs):
+    return "make_b2"
+
+
+def _fake_make_e(*args, **kwargs):
+    return "make_e"
+
+
+def _fake_make_tensor_stage(*args, **kwargs):
+    return "make_tensor_stage"
+
+
+def _fake_run_worker_tensor_window(*args, **kwargs):
+    return "run_worker_tensor_window"
+
+
+def _fake_cls_kwargs(cfg):
+    return {"max_concurrency": cfg.udf_concurrency, "use_process": None}
+
+
+def _fake_binary_views(arr):
+    return list(arr)
+
+
+def _fake_struct_columns(arr):
+    return dict(zip([f.name for f in arr.type], arr.flatten()))
+
+
+_FAKE_DEPENDENCIES = {
+    "_b2_query": _fake_b2_query,
+    "_e_query": _fake_e_query,
+    "_make_b2": _fake_make_b2,
+    "_make_e": _fake_make_e,
+    "_make_tensor_stage": _fake_make_tensor_stage,
+    "_run_worker_tensor_window": _fake_run_worker_tensor_window,
+    "_cls_kwargs": _fake_cls_kwargs,
+    "_binary_views": _fake_binary_views,
+    "_struct_columns": _fake_struct_columns,
+}
+
+
+def _pipeline_module() -> ModuleType:
+    """A stand-in for ``runner.ad_video_gop_dataloader`` with the functions the hook reads."""
+
+    module = ModuleType("runner.ad_video_gop_dataloader")
+    for name, function in _FAKE_DEPENDENCIES.items():
+        setattr(module, name, function)
+    module.pixel_spec = lambda fmt: {"dtype": "uint8", "pixel_shape": (3,)}
+    module.camera_order = lambda present: sorted(set(present))
+    module._TENSOR_QUERIES = {"b2": (lambda *a, **k: "df", True), "e": (lambda *a, **k: "df", True)}
+    module._stage = lambda name, default: default
+    module._resolved_df = lambda *a, **k: None
+    module._gop_plan = lambda *a, **k: None
+    module._target_struct = lambda *a, **k: None
+    module.MediaEnginePreflightError = type("MediaEnginePreflightError", (RuntimeError,), {})
+    return module
+
+
+class _Recorder:
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+
+    def __call__(self, *args) -> str:
+        self.calls.append(args)
+        return "original"
+
+
+def _fingerprints(module: ModuleType) -> dict[str, str]:
+    return {name: value for name, value in video.pipeline_fingerprints(module).items()}
+
+
+def _fake_daft_seam() -> dict[str, ModuleType]:
+    """``sys.modules`` entries for a ``daft`` with the three functions of the eager binding seam."""
+
+    class Func:
+        def __call__(self, *args, **kwargs) -> str:
+            return "eager"
+
+    class ClsBase:
+        def _daft_get_instance(self):
+            return self
+
+        def _daft_bind_method(self, method):
+            return method
+
+    udf = ModuleType("daft.udf")
+    udf_v2 = ModuleType("daft.udf.udf_v2")
+    udf_v2.Func, udf_v2.ClsBase = Func, ClsBase
+    udf.udf_v2 = udf_v2
+    module = ModuleType("daft")
+    module.__version__ = video.DAFT_VERSION
+    module.udf = udf
+    return {"daft": module, "daft.udf": udf, "daft.udf.udf_v2": udf_v2}
+
+
+def _seam_patch() -> mock._patch_dict:
+    return mock.patch.dict("sys.modules", _fake_daft_seam())
+
+
+class _Dispatch(unittest.TestCase):
+    def setUp(self) -> None:
+        video.reset_for_testing()
+        self.module = _pipeline_module()
+        self.expected = _fingerprints(self.module)
+        self.original = _Recorder()
+        self.cfg = SimpleNamespace(runner="ray", partitions=2, udf_concurrency=2, worker_tensor_size="1280x704",
+                                   udf_batch_size=4, pixel_format="rgb24")
+        patcher = _seam_patch()
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.seam = video.daft_fingerprints(sys.modules["daft"])
+
+    def tearDown(self) -> None:
+        video.reset_for_testing()
+
+    def test_original_window_when_nothing_is_requested(self) -> None:
+        with _env(**{MODE_VARIABLE: "auto"}):
+            result = video.run_window_dispatch(self.module, "b2", "frames", "blob", [], self.cfg, None, self.original,
+                                               self.expected)
+        self.assertEqual(result, "original")
+        self.assertEqual(video.snapshot()["windows_original"], 1)
+        self.assertEqual(video.snapshot()["fallbacks"], 0)
+
+    def test_fused_window_runs_and_is_counted(self) -> None:
+        table = object()
+        window = {"tensors": {"b1": {}, "b2": {}}, "meta": [], "stats": {}, "_arrow": None}
+        with _env(**{MODE_VARIABLE: "auto", ENV_VIDEO_FUSE: "1"}), \
+                mock.patch.object(video, "DAFT_SEAM", self.seam), \
+                mock.patch.object(video, "fused_table", return_value=table) as fused, \
+                mock.patch.object(video, "collect_window", return_value=(window["tensors"], [], {}, None)) as collect:
+            result = video.run_window_dispatch(self.module, "b2", "frames", "blob", [], self.cfg, None, self.original,
+                                               self.expected)
+        self.assertEqual(result["tensors"], window["tensors"])
+        self.assertTrue(result["worker_tensor"])
+        self.assertEqual(set(result["phase_s"]), {"daft_query_incl_worker_postprocess_s", "driver_arrow_view_s"})
+        fused.assert_called_once()
+        self.assertEqual(fused.call_args.args[1], "b2")
+        self.assertEqual(fused.call_args.args[-1], "actors")
+        collect.assert_called_once_with(self.module, table, self.cfg, "b2")
+        self.assertEqual(self.original.calls, [])
+        counts = video.snapshot()
+        self.assertEqual((counts["windows_fused"], counts["batches_fused"], counts["fallbacks"]), (1, 2, 0))
+
+    def test_tasks_pool_is_passed_through(self) -> None:
+        with _env(**{MODE_VARIABLE: "auto", ENV_VIDEO_FUSE: "1", ENV_VIDEO_FUSED_POOL: "tasks"}), \
+                mock.patch.object(video, "DAFT_SEAM", self.seam), \
+                mock.patch.object(video, "fused_table", return_value=object()) as fused, \
+                mock.patch.object(video, "collect_window", return_value=({}, [], {}, None)):
+            video.run_window_dispatch(self.module, "e", "frames", "blob", [], self.cfg, {"uri": "m"}, self.original,
+                                      self.expected)
+        self.assertEqual(fused.call_args.args[1], "e")
+        self.assertEqual(fused.call_args.args[-1], "tasks")
+
+    def test_falls_back_for_reasons(self) -> None:
+        cases = {
+            "runner_not_ray": ("b2", SimpleNamespace(**{**vars(self.cfg), "runner": "native"}), self.expected),
+            "no_worker_tensor_size": ("b2", SimpleNamespace(**{**vars(self.cfg), "worker_tensor_size": None}), self.expected),
+            "route_b1_unsupported": ("b1", self.cfg, self.expected),
+            "_make_b2": ("b2", self.cfg, {**self.expected, "_make_b2": "changed"}),
+        }
+        for reason, (path, cfg, expected) in cases.items():
+            video.reset_for_testing()
+            with _env(**{MODE_VARIABLE: "auto", ENV_VIDEO_FUSE: "1"}):
+                result = video.run_window_dispatch(self.module, path, "frames", "blob", [], cfg, None, self.original,
+                                                   expected)
+            self.assertEqual(result, "original", reason)
+            self.assertEqual(video.snapshot()["fallback_reasons"], {reason: 1})
+
+    def test_falls_back_when_daft_seam_changed(self) -> None:
+        for broken, reason in (({"version": "0.8.0", **{k: v for k, v in self.seam.items() if k != "version"}},
+                                "daft_version_mismatch"),
+                               ({**self.seam, "func_call": "other"}, "daft_func_call_mismatch")):
+            video.reset_for_testing()
+            with _env(**{MODE_VARIABLE: "auto", ENV_VIDEO_FUSE: "1"}), mock.patch.object(video, "DAFT_SEAM", broken):
+                result = video.run_window_dispatch(self.module, "b2", "frames", "blob", [], self.cfg, None, self.original,
+                                                   self.expected)
+            self.assertEqual(result, "original")
+            self.assertEqual(video.snapshot()["fallback_reasons"], {reason: 1})
+
+    def test_exception_inside_fused_window_falls_back(self) -> None:
+        with _env(**{MODE_VARIABLE: "auto", ENV_VIDEO_FUSE: "1"}), \
+                mock.patch.object(video, "DAFT_SEAM", self.seam), \
+                mock.patch.object(video, "fused_table", side_effect=RuntimeError("boom")):
+            result = video.run_window_dispatch(self.module, "b2", "frames", "blob", [], self.cfg, None, self.original,
+                                               self.expected)
+        self.assertEqual(result, "original")
+        self.assertEqual(video.snapshot()["fallback_reasons"], {"exception_RuntimeError": 1})
+        self.assertEqual(len(self.original.calls), 1)
+
+    def test_views_only_keeps_the_two_pool_plan(self) -> None:
+        window = {"worker_tensor": True, "phase_s": {"driver_arrow_view_s": 0.5}}
+        with _env(**{MODE_VARIABLE: "auto", ENV_VIDEO_COLLECT_VIEWS: "1"}), \
+                mock.patch.object(video, "worker_tensor_window_views", return_value=window) as views:
+            result = video.run_window_dispatch(self.module, "b2", "frames", "blob", [], self.cfg, None, self.original,
+                                               self.expected)
+        self.assertIs(result, window)
+        self.assertEqual(views.call_args.args[1:4], ("b2", "df", True))
+        self.assertEqual(video.snapshot()["windows_views_only"], 1)
+        self.assertEqual(self.original.calls, [])
+
+
+class _Install(unittest.TestCase):
+    def setUp(self) -> None:
+        video.reset_for_testing()
+        self.module = _pipeline_module()
+        self.original = _Recorder()
+        self.module._run_window = self.original
+        patcher = _seam_patch()
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self) -> None:
+        video.reset_for_testing()
+
+    def test_install_replaces_and_uninstall_restores(self) -> None:
+        self.assertTrue(install_video_window(self.module, _fingerprints(self.module)))
+        hooked = self.module._run_window
+        self.assertIsNot(hooked, self.original)
+        self.assertTrue(getattr(self.module, video._HOOK_FLAG))
+        self.assertTrue(install_video_window(self.module), "a second install is a no-op")
+        self.assertIs(self.module._run_window, hooked)
+        with _env(**{MODE_VARIABLE: "auto", ENV_VIDEO_FUSE: "1"}), \
+                mock.patch.object(video, "DAFT_SEAM", video.daft_fingerprints(sys.modules["daft"])), \
+                mock.patch.object(video, "fused_table", side_effect=ValueError("x")):
+            hooked("b2", "frames", "blob", [], SimpleNamespace(runner="ray", worker_tensor_size="1x1"), None)
+        self.assertEqual(len(self.original.calls), 1, "the replaced window reaches the pipeline's own window")
+        self.assertTrue(uninstall_video_window(self.module))
+        self.assertIs(self.module._run_window, self.original)
+        self.assertFalse(getattr(self.module, video._HOOK_FLAG, False))
+        self.assertFalse(uninstall_video_window(self.module))
+
+    def test_install_needs_the_pipeline_window(self) -> None:
+        self.assertFalse(install_video_window(ModuleType("empty")))
+
+
+class _FusedUDF(unittest.TestCase):
+    def setUp(self) -> None:
+        video.reset_for_testing()
+        self.record: dict = {}
+        self.decode = _FakeWrapper(_FakeFunc("decode", _decode_body, batch_size=4))
+        self.assemble = _FakeWrapper(_FakeFunc("assemble", _assemble_body, batch_size=4))
+        self.cfg = SimpleNamespace(udf_concurrency=8, udf_use_process=False)
+        self.module = _pipeline_module()
+
+    def tearDown(self) -> None:
+        video.reset_for_testing()
+
+    def _make(self, pool: str = "actors"):
+        with mock.patch.dict("sys.modules", {"daft": _fake_daft(self.record)}):
+            return make_fused_udf(self.module, self.cfg, self.decode, self.assemble, role="b2", pool=pool)
+
+    def test_batch_method_reads_a_daft_batch_func(self) -> None:
+        self.assertIs(batch_method(self.decode), self.decode._func)
+        self.assertIsNone(batch_method(SimpleNamespace()))
+        row = _FakeWrapper(_FakeFunc("row", _decode_body, 1))
+        row._func.is_batch = False
+        self.assertIsNone(batch_method(row))
+
+    def test_actor_pool_uses_the_pipeline_cls_options(self) -> None:
+        self._make()
+        self.assertEqual(self.record["options"], {"max_concurrency": 8, "use_process": None})
+
+    def test_tasks_pool_runs_without_an_actor_pool(self) -> None:
+        self._make(pool="tasks")
+        self.assertEqual(self.record["options"], {"use_process": False})
+
+    def test_fused_call_runs_decode_then_assemble_per_batch(self) -> None:
+        fused = self._make()
+        plans = [
+            [{"group_stream": "s", "targets": [{"slot": 0}], "ranges": [], "gops": []}] * 6,
+            [{"group_stream": "t", "targets": [{"slot": 1}], "ranges": [], "gops": []}],
+        ]
+        result = fused(_Column(plans))
+        # decode runs on slices of at most its batch size (4), in the field order of its method
+        self.assertEqual([len(call[0]) for call in self.decode._func.calls], [4, 2, 1])
+        self.assertEqual(self.decode._func.calls[0][0], ["s", "s", "s", "s"])
+        self.assertEqual(self.decode._func.calls[2][1], [[{"slot": 1}]])
+        # assemble receives every decode output of one batch, as list_agg would have handed them over
+        self.assertEqual(len(self.assemble._func.calls), 2)
+        self.assertEqual([len(o["items"]) for o in self.assemble._func.calls[0][0][0]], [1] * 6)
+        self.assertEqual([row["slots"] for row in result], [[0] * 6, [1]])
+        counts = video.snapshot()
+        self.assertEqual((counts["fused_calls"], counts["fused_batches"]), (1, 2))
+
+    def test_rejects_a_non_batch_method(self) -> None:
+        row = _FakeWrapper(_FakeFunc("row", _decode_body, 1))
+        row._func.is_batch = False
+        with mock.patch.dict("sys.modules", {"daft": _fake_daft(self.record)}):
+            with self.assertRaises(TypeError):
+                make_fused_udf(self.module, self.cfg, row, self.assemble, role="b2")
+
+    def test_column_exposes_to_pylist_only(self) -> None:
+        column = _Column([1, 2])
+        self.assertEqual(column.to_pylist(), [1, 2])
+        self.assertIsNot(column.to_pylist(), column.values)
+
+
+class _Guards(unittest.TestCase):
+    def test_pipeline_fingerprints_report_a_missing_or_changed_function(self) -> None:
+        module = _pipeline_module()
+        expected = _fingerprints(module)
+        self.assertIsNone(video.pipeline_source_matches(module, expected))
+        delattr(module, "_binary_views")
+        self.assertEqual(video.pipeline_source_matches(module, expected), "_binary_views")
+        module._cls_kwargs = lambda cfg: {"other": True}
+        self.assertEqual(video.pipeline_source_matches(module, expected), "_cls_kwargs")
+
+    def test_daft_seam_is_checked_by_version_and_fingerprints(self) -> None:
+        with _seam_patch():
+            seam = video.daft_fingerprints(sys.modules["daft"])
+            self.assertIsNone(video.daft_seam_matches(sys.modules["daft"], seam))
+            other = _fake_daft_seam()
+            other["daft"].__version__ = "0.8.0"
+            self.assertEqual(video.daft_seam_matches(other["daft"], seam), "daft_version_mismatch")
+
+            class Func:
+                def __call__(self, *args, **kwargs) -> str:
+                    return "eager, differently"
+            changed = _fake_daft_seam()
+            changed["daft.udf.udf_v2"].Func = Func
+            with mock.patch.dict("sys.modules", changed):
+                self.assertEqual(video.daft_seam_matches(sys.modules["daft"], seam), "daft_func_call_mismatch")
+
+    def test_recorded_fingerprints_cover_every_dependency(self) -> None:
+        self.assertEqual(tuple(video.PIPELINE_FINGERPRINTS), DEPENDS_ON)
+        self.assertTrue(all(video.PIPELINE_FINGERPRINTS.values()))
+        self.assertEqual(video.DAFT_SEAM["version"], video.DAFT_VERSION)
+        self.assertTrue(all(video.DAFT_SEAM.values()))
+
+
+class _Diagnostics(unittest.TestCase):
+    def setUp(self) -> None:
+        video.reset_for_testing()
+
+    def tearDown(self) -> None:
+        video.reset_for_testing()
+
+    def test_snapshot_and_diagnostic_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, _env(UDFJIT_COLUMNAR_DIAGNOSTIC_DIR=directory):
+            video._count("windows_fused")
+            video._add_time("collect_s", 0.25)
+            video._fallback("runner_not_ray")
+            video._record()
+            path = Path(directory) / f"{video.DIAGNOSTIC_PREFIX}{os.getpid()}.json"
+            body = json.loads(path.read_text())
+        self.assertEqual(body["windows_fused"], 1)
+        self.assertEqual(body["collect_s"], 0.25)
+        self.assertEqual(body["fallback_reasons"], {"runner_not_ray": 1})
+        self.assertEqual(body["pid"], os.getpid())
+
+    def test_record_without_a_directory_writes_nothing(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("UDFJIT_COLUMNAR_DIAGNOSTIC_DIR", None)
+            video._record()
+        self.assertEqual(video.snapshot()["windows_fused"], 0)
+
+
+@unittest.skipUnless(np is not None and pa is not None, "pyarrow and numpy are required")
+class _CollectWindow(unittest.TestCase):
+    """The chunk-wise collection equals the pipeline's ``combine_chunks`` extraction."""
+
+    @staticmethod
+    def _binary_views(arr):
+        if len(arr) == 0:
+            return []
+        _, offsets_buf, data_buf = arr.buffers()[:3]
+        off_t = np.int64 if pa.types.is_large_binary(arr.type) else np.int32
+        offsets = np.frombuffer(offsets_buf, dtype=off_t)[arr.offset:arr.offset + len(arr) + 1]
+        data = memoryview(data_buf) if data_buf is not None else memoryview(b"")
+        valid = arr.is_valid().to_pylist()
+        return [data[int(offsets[i]):int(offsets[i + 1])] if valid[i] else None for i in range(len(arr))]
+
+    def _module(self) -> ModuleType:
+        module = ModuleType("runner.ad_video_gop_dataloader")
+        module.pixel_spec = lambda fmt: {"dtype": "uint8", "pixel_shape": (3,)}
+        module.camera_order = lambda present: sorted(set(present))
+        module._struct_columns = lambda arr: dict(zip([f.name for f in arr.type], arr.flatten()))
+        module._binary_views = self._binary_views
+        return module
+
+    def _table(self, batches: int) -> pa.Table:
+        meta_t = pa.struct([pa.field("history_index", pa.int64()), pa.field("camera_id", pa.string())])
+        t_type = pa.struct([
+            pa.field("tensor", pa.binary()), pa.field("tensor_shape", pa.list_(pa.int64())),
+            pa.field("dtype", pa.string()), pa.field("layout", pa.string()), pa.field("valid", pa.list_(pa.bool_())),
+            pa.field("meta", pa.list_(meta_t)), pa.field("decode_stats", pa.string()),
+            pa.field("tensor_worker_pid", pa.int64()),
+        ])
+        rows = []
+        for b in range(batches):
+            pixels = bytes([b + 1] * (2 * 2 * 3))
+            rows.append({"tensor": pixels, "tensor_shape": [1, 1, 2, 2, 3], "dtype": "uint8", "layout": "history,camera,H,W,C",
+                         "valid": [True], "meta": [{"history_index": 0, "camera_id": "CAM_FRONT"}],
+                         "decode_stats": json.dumps({"read_calls": b + 1, "worker_pids": [100 + b]}),
+                         "tensor_worker_pid": 200 + b})
+        arrays = [pa.array([rows[0]], type=t_type), pa.array(rows[1:], type=t_type)]
+        return pa.table({
+            "tensor_batch_id": pa.array([f"b{i}" for i in range(batches)]),
+            "group_streams": pa.array([["s1", "s2"] for _ in range(batches)]),
+            "ranges_l": pa.array([[{"read_start": 0, "read_end": 1}] for _ in range(2)] for _ in range(batches)),
+            "t": pa.chunked_array(arrays, type=t_type),
+        })
+
+    def test_chunked_collection_matches_combined_extraction(self) -> None:
+        module, cfg = self._module(), SimpleNamespace(pixel_format="rgb24")
+        tbl = self._table(3)
+        tensors, meta, stats, plan = collect_window(module, tbl, cfg, "b2")
+        cols = module._struct_columns(tbl.column("t").combine_chunks())
+        combined_views = module._binary_views(cols["tensor"])
+        self.assertEqual(sorted(tensors), ["b0", "b1", "b2"])
+        for i, bid in enumerate(tbl.column("tensor_batch_id").to_pylist()):
+            arr = tensors[bid]["tensor"]
+            self.assertEqual(arr.shape, (1, 1, 2, 2, 3))
+            self.assertEqual(bytes(memoryview(arr).cast("B")), bytes(combined_views[i]))
+            self.assertEqual(tensors[bid]["flat"].shape, (1, 2, 2, 3))
+            self.assertTrue(tensors[bid]["valid"].all())
+            self.assertEqual(tensors[bid]["history"], [0])
+        self.assertEqual([m["camera_id"] for m in meta], ["CAM_FRONT"] * 3)
+        self.assertEqual((stats["read_calls"], stats["worker_pids"], stats["tensor_worker_pids"], stats["groups"]), (6, [100, 101, 102], [200, 201, 202], 6))
+        self.assertEqual(plan.num_rows, 6)
+        self.assertEqual(plan.column("group_stream").to_pylist(), ["s1", "s2"] * 3)
+
+    def test_views_point_into_their_own_chunk(self) -> None:
+        module, cfg = self._module(), SimpleNamespace(pixel_format="rgb24")
+        tbl = self._table(3)
+        tensors, *_ = collect_window(module, tbl, cfg, "e")
+        first, rest = tbl.column("t").chunks
+        for bid, chunk, value in (("b0", first, 1), ("b1", rest, 2)):
+            flat = tensors[bid]["flat"]
+            self.assertEqual(bytes(memoryview(flat).cast("B")), bytes([value] * 12))
+            buffer = module._struct_columns(chunk)["tensor"].buffers()[2]
+            address = flat.__array_interface__["data"][0]
+            self.assertTrue(buffer.address <= address and address + 12 <= buffer.address + buffer.size, bid)
+
+    def test_empty_and_single_chunk_tables(self) -> None:
+        module, cfg = self._module(), SimpleNamespace(pixel_format="rgb24")
+        tensors, meta, stats, plan = collect_window(module, self._table(1), cfg, "b2")
+        self.assertEqual(sorted(tensors), ["b0"])
+        self.assertEqual(stats["worker_pids"], [100])
+        self.assertEqual(plan.num_rows, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

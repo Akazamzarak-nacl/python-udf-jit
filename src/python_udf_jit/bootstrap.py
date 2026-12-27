@@ -208,6 +208,27 @@ def install_actor_pool_dispatch_hook() -> PostImportHook | None:
     return install_post_import_hook(TARGET_MODULE, _install_least_loaded_dispatch)
 
 
+def _install_video_window(module: ModuleType) -> None:
+    from python_udf_jit.integration.daft_ray.video_fused_window import (
+        install_video_window,
+    )
+
+    install_video_window(module)
+
+
+def install_video_window_hook() -> PostImportHook | None:
+    """Hook ``runner.ad_video_gop_dataloader`` when a video window switch asks for it."""
+
+    from python_udf_jit.integration.daft_ray.video_fused_window import (
+        TARGET_MODULE,
+        video_window_requested,
+    )
+
+    if not video_window_requested():
+        return None
+    return install_post_import_hook(TARGET_MODULE, _install_video_window)
+
+
 def bootstrap_from_environment() -> PostImportHook | None:
     """Lightweight `.pth` entry: never import Daft/Ray in off mode or eagerly.
 
@@ -216,9 +237,11 @@ def bootstrap_from_environment() -> PostImportHook | None:
     ``UDFJIT_MINHASH_UNION_FIND=1`` hooks the MinHash grouping on both of its paths
     (``runner.minhash_lsh`` and the pipeline's ``runner.native_propagation``),
     ``UDFJIT_FILTER_ACTOR_POOL=1`` hooks the pipeline's filter factory,
-    ``UDFJIT_LANCE_SINK_WORKERS=N`` (2 or more) hooks the Lance fragment writer, and
+    ``UDFJIT_LANCE_SINK_WORKERS=N`` (2 or more) hooks the Lance fragment writer,
     ``UDFJIT_ACTOR_POOL_DISPATCH=least-loaded`` hooks the task dispatch of Daft's
-    actor pools. The entry only registers post-import hooks and imports neither
+    actor pools, and ``UDFJIT_VIDEO_FUSE_DECODE_TENSOR=1`` or
+    ``UDFJIT_VIDEO_COLLECT_VIEWS=1`` hooks the window runner of the ADS video dataloader.
+    The entry only registers post-import hooks and imports neither
     Daft nor Lance.
     """
 
@@ -230,4 +253,5 @@ def bootstrap_from_environment() -> PostImportHook | None:
     install_filter_actor_pool_hook()
     install_parallel_lance_sink_hook()
     install_actor_pool_dispatch_hook()
+    install_video_window_hook()
     return daft_hook
